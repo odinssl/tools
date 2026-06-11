@@ -560,7 +560,9 @@ cat > "$CONFIG_FILE" <<EOF
             },
             "streamSettings": {
                 "network": "ws",
-                "wsSettings": {},
+                "wsSettings": {
+                    "path": "/odin-ssl/"
+                },
                 "security": "tls",
                 "tlsSettings": {
                     "serverName": "",
