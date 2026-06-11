@@ -488,8 +488,10 @@ cat > "$CONFIG_FILE" <<EOF
                 "decryption": "none"
             },
             "streamSettings": {
-                "network": "tcp",
-                "tcpSettings": {},
+                "network": "grpc",
+                "grpcSettings": {
+                    "serviceName": ""
+                },
                 "security": "reality",
                 "realitySettings": {
                     "show": false,
