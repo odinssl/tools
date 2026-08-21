@@ -15,18 +15,49 @@ fi
 echo -e "${CYAN}"
 echo "===================================="
 echo "          GitHub: Netplas"
-echo "          Tunnel v3 (Optimized)"
+echo "    Tunnel v3 (Optimized + Proxy)"
 echo "===================================="
 echo -e "${RESET}"
+
+# Ask for Proxy
+echo -e "${YELLOW}[?] اگر روی سرور ایران هستید و برای نصب پیش‌نیازها به پراکسی نیاز دارید، پورت و آی‌پی آن را وارد کنید.${RESET}"
+echo -e "${YELLOW}مثال: 127.0.0.1:1080${RESET}"
+read -p "آدرس پراکسی SOCKS5 (برای رد شدن فقط Enter بزنید): " PROXY_ADDR
+
+if [[ -n "$PROXY_ADDR" ]]; then
+    echo -e "${GREEN}[*] Setting up temporary proxy for installation...${RESET}"
+    export http_proxy="socks5h://${PROXY_ADDR}"
+    export https_proxy="socks5h://${PROXY_ADDR}"
+    export ALL_PROXY="socks5h://${PROXY_ADDR}"
+    
+    echo "Acquire::http::Proxy \"socks5h://${PROXY_ADDR}\";" > /etc/apt/apt.conf.d/99temp-proxy
+    echo "Acquire::https::Proxy \"socks5h://${PROXY_ADDR}\";" >> /etc/apt/apt.conf.d/99temp-proxy
+fi
 
 # Check and Install Dependencies
 if ! command -v awg &> /dev/null || ! command -v awg-quick &> /dev/null; then
     echo -e "${YELLOW}[*] Installing AmneziaWG and dependencies...${RESET}"
     apt-get update
-    apt-get install -y curl wget iptables software-properties-common iproute2
-    add-apt-repository -y ppa:amnezia/ppa &>/dev/null
+    apt-get install -y curl wget iptables software-properties-common iproute2 gnupg2
+    
+    add-apt-repository -y ppa:amnezia/ppa < /dev/null
     apt-get update
     apt-get install -y amneziawg amneziawg-tools
+
+    if ! command -v awg &> /dev/null; then
+        echo -e "${RED}[!] نصب AmneziaWG با خطا مواجه شد. لطفاً ارتباط پراکسی را بررسی کنید.${RESET}"
+        # Cleanup before exit
+        rm -f /etc/apt/apt.conf.d/99temp-proxy
+        unset http_proxy https_proxy ALL_PROXY
+        exit 1
+    fi
+fi
+
+# Cleanup Proxy after successful installation
+if [[ -n "$PROXY_ADDR" ]]; then
+    echo -e "${GREEN}[*] Removing temporary installation proxy...${RESET}"
+    rm -f /etc/apt/apt.conf.d/99temp-proxy
+    unset http_proxy https_proxy ALL_PROXY
 fi
 
 # Enable IP Forwarding Permanently
@@ -38,6 +69,7 @@ MAIN_INTERFACE=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | hea
 AWG_CONF_DIR="/etc/amnezia/amneziawg"
 AWG_CONF_FILE="$AWG_CONF_DIR/awg0.conf"
 
+echo ""
 echo "Select an option:"
 echo "1 - IRAN Server Configuration"
 echo "2 - FOREIGN Server Configuration"
@@ -46,7 +78,6 @@ read -p "Enter your choice (1, 2 or 3): " LOCATION
 
 if [[ "$LOCATION" == "3" ]]; then
     echo -e "${RED}[*] Uninstalling and cleaning up AmneziaWG tunnel...${RESET}"
-    # Safely bring down the interface and remove its specific iptables rules
     if systemctl is-active --quiet awg-quick@awg0; then
         systemctl disable --now awg-quick@awg0
     elif ip link show awg0 &> /dev/null; then
@@ -76,7 +107,6 @@ if [[ "$LOCATION" == "1" ]]; then
     echo -e "${YELLOW}[?] Please run the Foreign server script first and copy its Public Key.${RESET}"
     read -p "Enter FOREIGN server Public Key: " FOREIGN_PUBKEY
 
-    # Create optimized configuration file for Iran
     cat <<EOF > $AWG_CONF_FILE
 [Interface]
 PrivateKey = $PrivKey
@@ -103,7 +133,6 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 EOF
 
-    # Enable and start the service
     systemctl enable --now awg-quick@awg0
     echo -e "${GREEN}[+] Iran server configured successfully with anti-filter tunnel!${RESET}"
     echo -e "Your Iran Server Public Key (give this to foreign if needed): ${CYAN}$PubKey${RESET}"
@@ -114,7 +143,6 @@ elif [[ "$LOCATION" == "2" ]]; then
     read -p "Press Enter after you have saved this key..."
     read -p "Enter IRAN server Public Key: " IRAN_PUBKEY
 
-    # Create optimized configuration file for Foreign
     cat <<EOF > $AWG_CONF_FILE
 [Interface]
 PrivateKey = $PrivKey
@@ -141,7 +169,6 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 EOF
 
-    # Enable and start the service
     systemctl enable --now awg-quick@awg0
     echo -e "${GREEN}[+] Foreign server configured successfully with anti-filter tunnel!${RESET}"
 
