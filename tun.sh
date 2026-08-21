@@ -20,9 +20,9 @@ echo "===================================="
 echo -e "${RESET}"
 
 # Ask for Proxy
-echo -e "${YELLOW}[?] اگر روی سرور ایران هستید و برای نصب پیش‌نیازها به پراکسی نیاز دارید، پورت و آی‌پی آن را وارد کنید.${RESET}"
-echo -e "${YELLOW}مثال: 127.0.0.1:1080${RESET}"
-read -p "آدرس پراکسی SOCKS5 (برای رد شدن فقط Enter بزنید): " PROXY_ADDR
+echo -e "${YELLOW}[?] If you are on the IRAN server and need a proxy for installation, enter it below.${RESET}"
+echo -e "${YELLOW}Examples: 127.0.0.1:1080 or user:pass@127.0.0.1:1080${RESET}"
+read -p "SOCKS5 Proxy Address (Press Enter to skip): " PROXY_ADDR
 
 if [[ -n "$PROXY_ADDR" ]]; then
     echo -e "${GREEN}[*] Setting up temporary proxy for installation...${RESET}"
@@ -45,7 +45,7 @@ if ! command -v awg &> /dev/null || ! command -v awg-quick &> /dev/null; then
     apt-get install -y amneziawg amneziawg-tools
 
     if ! command -v awg &> /dev/null; then
-        echo -e "${RED}[!] نصب AmneziaWG با خطا مواجه شد. لطفاً ارتباط پراکسی را بررسی کنید.${RESET}"
+        echo -e "${RED}[!] AmneziaWG installation failed. Please check your proxy connection or network.${RESET}"
         # Cleanup before exit
         rm -f /etc/apt/apt.conf.d/99temp-proxy
         unset http_proxy https_proxy ALL_PROXY
