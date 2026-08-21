@@ -15,7 +15,7 @@ fi
 echo -e "${CYAN}"
 echo "===================================="
 echo "          GitHub: Netplas"
-echo "    Tunnel v3 (Optimized + Proxy)"
+echo "  Tunnel v3 (Ultimate Auto-Fix)"
 echo "===================================="
 echo -e "${RESET}"
 
@@ -34,23 +34,38 @@ if [[ -n "$PROXY_ADDR" ]]; then
     echo "Acquire::https::Proxy \"socks5h://${PROXY_ADDR}\";" >> /etc/apt/apt.conf.d/99temp-proxy
 fi
 
-# Check and Install Dependencies
-if ! command -v awg &> /dev/null || ! command -v awg-quick &> /dev/null; then
-    echo -e "${YELLOW}[*] Installing AmneziaWG and dependencies...${RESET}"
-    apt-get update
-    apt-get install -y curl wget iptables software-properties-common iproute2 gnupg2
+# Advanced Dependency & DKMS Check
+if ! command -v awg &> /dev/null || ! modprobe amneziawg &> /dev/null; then
+    echo -e "${YELLOW}[*] Missing dependencies or kernel module. Starting Auto-Fix process...${RESET}"
     
-    add-apt-repository -y ppa:amnezia/ppa < /dev/null
+    # Fix broken installs first
+    dpkg --configure -a > /dev/null 2>&1
+    apt-get install -f -y > /dev/null 2>&1
+
+    apt-get update
+    apt-get install -y curl wget iptables software-properties-common iproute2 gnupg2 linux-headers-$(uname -r)
+    
+    if ! grep -q "^deb .*amnezia" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+        add-apt-repository -y ppa:amnezia/ppa < /dev/null
+    fi
+    
     apt-get update
     apt-get install -y amneziawg amneziawg-tools
+    
+    # Force rebuild DKMS if module still fails to load
+    if ! modprobe amneziawg &> /dev/null; then
+        echo -e "${YELLOW}[*] Kernel module not found. Forcing DKMS rebuild...${RESET}"
+        apt-get install --reinstall -y amneziawg-dkms amneziawg
+    fi
 
-    if ! command -v awg &> /dev/null; then
-        echo -e "${RED}[!] AmneziaWG installation failed. Please check your proxy connection or network.${RESET}"
+    if ! command -v awg &> /dev/null || ! modprobe amneziawg &> /dev/null; then
+        echo -e "${RED}[!] Critical Error: Failed to install or load AmneziaWG module. Check proxy/network.${RESET}"
         # Cleanup before exit
         rm -f /etc/apt/apt.conf.d/99temp-proxy
         unset http_proxy https_proxy ALL_PROXY
         exit 1
     fi
+    echo -e "${GREEN}[+] AmneziaWG and Kernel modules are successfully installed and loaded!${RESET}"
 fi
 
 # Cleanup Proxy after successful installation
