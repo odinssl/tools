@@ -5,11 +5,27 @@ INSTALL_DIR="/opt/vless-speedtester"
 CONFIG_FILE="${INSTALL_DIR}/c4s.txt"
 TESTER_FILE="${INSTALL_DIR}/tester.py"
 BIN_LINK="/usr/local/bin/vtest"
+TUN2SOCKS_BIN="/usr/local/bin/tun2socks"
+NS_NAME="vpntest"
 
-echo "[*] Checking root privileges..."
 if [[ $EUID -ne 0 ]]; then
-    echo "[!] Please run as root (sudo bash install.sh)"
+    echo "[!] Please run as root."
     exit 1
+fi
+
+uninstall_all() {
+    echo "[*] Uninstalling vtest and cleaning up all components..."
+    ip netns del "${NS_NAME}" 2>/dev/null || true
+    ip link del tun_vpn 2>/dev/null || true
+    ip link del veth_h 2>/dev/null || true
+    rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray*
+    echo "[+] Completely uninstalled."
+    echo "    (Note: system packages like python3, curl, unzip, iproute2 and /usr/bin/speedtest were kept intact.)"
+    exit 0
+}
+
+if [[ "${1:-}" == "uninstall" || "${1:-}" == "--uninstall" || "${1:-}" == "remove" ]]; then
+    uninstall_all
 fi
 
 echo "[*] Detecting CPU architecture..."
@@ -34,7 +50,7 @@ esac
 echo "[*] Installing system dependencies..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl wget unzip iproute2 python3 ca-certificates
+apt-get install -y curl unzip iproute2 python3 ca-certificates
 
 echo "[*] Preparing installation directory: ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
@@ -45,29 +61,30 @@ if command -v snap >/dev/null 2>&1 && snap list speedtest >/dev/null 2>&1; then
 fi
 
 if ! command -v speedtest >/dev/null 2>&1 || [[ "$(command -v speedtest)" == *"/snap/"* ]]; then
-    curl -sL "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz" | tar -xz -C /usr/local/bin speedtest
+    curl -fSL "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz" | tar -xz -C /usr/local/bin speedtest
     chmod +x /usr/local/bin/speedtest
 fi
-SPEEDTEST_PATH=$(command -v speedtest)
-echo "    [+] speedtest installed at: ${SPEEDTEST_PATH}"
+echo "    [+] speedtest ready at: $(command -v speedtest)"
 
 echo "[*] Installing tun2socks..."
-wget -qO /tmp/tun2socks.zip "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-${T2S_ARCH}.zip"
-unzip -o /tmp/tun2socks.zip -d /tmp/tun2socks_ext >/dev/null
-mv "/tmp/tun2socks_ext/tun2socks-${T2S_ARCH}" /usr/local/bin/tun2socks
-chmod +x /usr/local/bin/tun2socks
 rm -rf /tmp/tun2socks.zip /tmp/tun2socks_ext
-echo "    [+] tun2socks installed at: /usr/local/bin/tun2socks"
+curl -fSL --connect-timeout 15 --progress-bar -o /tmp/tun2socks.zip "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-${T2S_ARCH}.zip"
+unzip -o /tmp/tun2socks.zip -d /tmp/tun2socks_ext >/dev/null
+mv /tmp/tun2socks_ext/tun2socks-* "${TUN2SOCKS_BIN}"
+chmod +x "${TUN2SOCKS_BIN}"
+rm -rf /tmp/tun2socks.zip /tmp/tun2socks_ext
+echo "    [+] tun2socks installed at: ${TUN2SOCKS_BIN}"
 
 echo "[*] Installing Xray core..."
-wget -qO /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-${XRAY_ARCH}.zip"
+rm -f /tmp/xray.zip
+curl -fSL --connect-timeout 15 --progress-bar -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-${XRAY_ARCH}.zip"
 unzip -o /tmp/xray.zip -d "${INSTALL_DIR}" xray >/dev/null
 chmod +x "${INSTALL_DIR}/xray"
 rm -f /tmp/xray.zip
 echo "    [+] Xray installed at: ${INSTALL_DIR}/xray"
 
 echo "[*] Creating tester.py..."
-cat << EOF > "${TESTER_FILE}"
+cat << 'EOF' > "${TESTER_FILE}"
 import json
 import os
 import shutil
@@ -434,6 +451,14 @@ touch "${CONFIG_FILE}"
 
 cat << EOF > "${BIN_LINK}"
 #!/usr/bin/env bash
+if [[ "\${1:-}" == "uninstall" || "\${1:-}" == "--uninstall" || "\${1:-}" == "remove" ]]; then
+    ip netns del "${NS_NAME}" 2>/dev/null || true
+    ip link del tun_vpn 2>/dev/null || true
+    ip link del veth_h 2>/dev/null || true
+    rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray*
+    echo "[+] vtest completely uninstalled."
+    exit 0
+fi
 python3 "${TESTER_FILE}" "\$@"
 EOF
 chmod +x "${BIN_LINK}"
@@ -441,6 +466,7 @@ chmod +x "${BIN_LINK}"
 echo ""
 echo "[+] Installation completed successfully!"
 echo "    - Put your VLESS links in: ${CONFIG_FILE}"
-echo "    - Run from anywhere using: vtest"
-echo "    - Or pass a custom file:   vtest /path/to/my_configs.txt"
-echo "    - Custom Ookla server ID:  SPEEDTEST_SERVER_ID=44081 vtest"
+echo "    - Run tests:               vtest"
+echo "    - Custom file:             vtest /path/to/file.txt"
+echo "    - Custom Ookla server:     SPEEDTEST_SERVER_ID=44081 vtest"
+echo "    - Uninstall everything:    vtest uninstall"
