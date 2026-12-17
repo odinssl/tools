@@ -7,18 +7,30 @@ TESTER_FILE="${INSTALL_DIR}/tester.py"
 BIN_LINK="/usr/local/bin/vtest"
 TUN2SOCKS_BIN="/usr/local/bin/tun2socks"
 NS_NAME="vpntest"
+PROXY_URL="${FALLBACK_PROXY:-socks5h://odin:Nistdarjahan45@193.186.32.74:3579}"
 
 if [[ $EUID -ne 0 ]]; then
     echo "[!] Please run as root."
     exit 1
 fi
 
+dl() {
+    local url="$1"
+    local out="$2"
+    echo "    [*] Downloading: ${url}"
+    if curl -fSL --connect-timeout 8 --max-time 45 --progress-bar -o "${out}" "${url}"; then
+        return 0
+    fi
+    echo "    [!] Direct download failed/timed out. Retrying via fallback proxy..."
+    curl -fSL -x "${PROXY_URL}" --connect-timeout 15 --max-time 120 --progress-bar -o "${out}" "${url}"
+}
+
 uninstall_all() {
     echo "[*] Uninstalling vtest and cleaning up all components..."
     ip netns del "${NS_NAME}" 2>/dev/null || true
     ip link del tun_vpn 2>/dev/null || true
     ip link del veth_h 2>/dev/null || true
-    rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray*
+    rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray* /tmp/speedtest.tgz
     echo "[+] Completely uninstalled."
     echo "    (Note: system packages like python3, curl, unzip, iproute2 and speedtest binary were kept intact.)"
     exit 0
@@ -62,16 +74,18 @@ fi
 
 if ! command -v speedtest >/dev/null 2>&1 || [[ "$(command -v speedtest)" == *"/snap/"* ]] || speedtest --version 2>&1 | grep -qi "speedtest-cli"; then
     apt-get remove -y speedtest-cli 2>/dev/null || true
-    rm -f /usr/bin/speedtest
-    curl -fSL "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz" | tar -xz -C /usr/local/bin speedtest
+    rm -f /usr/bin/speedtest /tmp/speedtest.tgz
+    dl "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz" /tmp/speedtest.tgz
+    tar -xzf /tmp/speedtest.tgz -C /usr/local/bin speedtest
     chmod +x /usr/local/bin/speedtest
+    rm -f /tmp/speedtest.tgz
     hash -r
 fi
 echo "    [+] speedtest ready at: $(command -v speedtest)"
 
 echo "[*] Installing tun2socks..."
 rm -rf /tmp/tun2socks.zip /tmp/tun2socks_ext
-curl -fSL --connect-timeout 15 --progress-bar -o /tmp/tun2socks.zip "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-${T2S_ARCH}.zip"
+dl "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-${T2S_ARCH}.zip" /tmp/tun2socks.zip
 unzip -o /tmp/tun2socks.zip -d /tmp/tun2socks_ext >/dev/null
 mv /tmp/tun2socks_ext/tun2socks-* "${TUN2SOCKS_BIN}"
 chmod +x "${TUN2SOCKS_BIN}"
@@ -80,7 +94,7 @@ echo "    [+] tun2socks installed at: ${TUN2SOCKS_BIN}"
 
 echo "[*] Installing Xray core..."
 rm -f /tmp/xray.zip
-curl -fSL --connect-timeout 15 --progress-bar -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-${XRAY_ARCH}.zip"
+dl "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-${XRAY_ARCH}.zip" /tmp/xray.zip
 unzip -o /tmp/xray.zip -d "${INSTALL_DIR}" xray >/dev/null
 chmod +x "${INSTALL_DIR}/xray"
 rm -f /tmp/xray.zip
@@ -88,6 +102,7 @@ echo "    [+] Xray installed at: ${INSTALL_DIR}/xray"
 
 echo "[*] Creating tester.py..."
 cat << 'EOF' > "${TESTER_FILE}"
+import base64
 import json
 import os
 import shutil
@@ -130,6 +145,52 @@ def cleanup_netns():
     run_cmd("ip link del veth_h")
 
 
+def parse_ss(url):
+    try:
+        raw = url.strip()
+        if not raw.startswith("ss://"):
+            return None
+        body = raw[5:]
+        name = ""
+        if "#" in body:
+            body, frag = body.split("#", 1)
+            name = urllib.parse.unquote(frag)
+        if "?" in body:
+            body = body.split("?", 1)[0]
+
+        def b64dec(s):
+            s = s.strip()
+            s += "=" * ((4 - len(s) % 4) % 4)
+            return base64.urlsafe_b64decode(s).decode("utf-8")
+
+        if "@" in body:
+            userinfo, hostport = body.rsplit("@", 1)
+            if ":" in userinfo:
+                method, password = userinfo.split(":", 1)
+            else:
+                decoded = b64dec(userinfo)
+                method, password = decoded.split(":", 1)
+        else:
+            decoded = b64dec(body)
+            userinfo, hostport = decoded.rsplit("@", 1)
+            method, password = userinfo.split(":", 1)
+
+        host, port = hostport.rsplit(":", 1)
+        host = host.strip("[]")
+        return {
+            "protocol": "shadowsocks",
+            "raw": raw,
+            "address": host,
+            "port": int(port),
+            "method": method,
+            "password": password,
+            "host": host,
+            "name": name or host,
+        }
+    except Exception:
+        return None
+
+
 def parse_vless(url):
     try:
         parsed = urllib.parse.urlparse(url.strip())
@@ -142,6 +203,7 @@ def parse_vless(url):
 
         alpn_raw = qs.get("alpn", ["http/1.1"])[0]
         return {
+            "protocol": "vless",
             "raw": url.strip(),
             "uuid": uuid,
             "address": address,
@@ -161,7 +223,7 @@ def parse_vless(url):
         return None
 
 
-def generate_xray_config(vless_data, local_port):
+def generate_xray_config(cfg, local_port):
     config = {
         "log": {"loglevel": "none"},
         "dns": {"servers": ["1.1.1.1", "8.8.8.8"]},
@@ -180,72 +242,91 @@ def generate_xray_config(vless_data, local_port):
                 "settings": {"address": "1.1.1.1", "port": 53, "network": "tcp,udp"},
             },
         ],
-        "outbounds": [
+        "outbounds": [],
+    }
+
+    if cfg.get("protocol") == "shadowsocks":
+        config["outbounds"] = [
+            {
+                "protocol": "shadowsocks",
+                "settings": {
+                    "servers": [
+                        {
+                            "address": cfg["address"],
+                            "port": cfg["port"],
+                            "method": cfg["method"],
+                            "password": cfg["password"],
+                        }
+                    ]
+                },
+            }
+        ]
+    else:
+        stream_settings = {
+            "network": cfg["type"],
+            "security": cfg["security"],
+        }
+
+        if cfg["security"] == "tls":
+            stream_settings["tlsSettings"] = {
+                "serverName": cfg["sni"],
+                "fingerprint": cfg["fp"],
+            }
+            if cfg["alpn"]:
+                stream_settings["tlsSettings"]["alpn"] = cfg["alpn"]
+
+        if cfg["type"] == "tcp" and cfg["headerType"] == "http":
+            hosts = [h.strip() for h in cfg["host"].split(",") if h.strip()]
+            stream_settings["tcpSettings"] = {
+                "header": {
+                    "type": "http",
+                    "request": {
+                        "version": "1.1",
+                        "method": "GET",
+                        "path": [cfg["path"] or "/"],
+                        "headers": {
+                            "Host": hosts,
+                            "User-Agent": [
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                            ],
+                            "Accept-Encoding": ["gzip, deflate"],
+                            "Connection": ["keep-alive"],
+                            "Pragma": "no-cache",
+                        },
+                    },
+                }
+            }
+        elif cfg["type"] == "ws":
+            stream_settings["wsSettings"] = {
+                "path": cfg["path"],
+                "headers": {"Host": cfg["host"]} if cfg["host"] else {},
+            }
+        elif cfg["type"] == "xhttp":
+            stream_settings["xhttpSettings"] = {
+                "path": cfg["path"],
+                "host": cfg["host"] if cfg["host"] else cfg["sni"],
+            }
+
+        config["outbounds"] = [
             {
                 "protocol": "vless",
                 "settings": {
                     "vnext": [
                         {
-                            "address": vless_data["address"],
-                            "port": vless_data["port"],
+                            "address": cfg["address"],
+                            "port": cfg["port"],
                             "users": [
                                 {
-                                    "id": vless_data["uuid"],
-                                    "encryption": vless_data["encryption"],
+                                    "id": cfg["uuid"],
+                                    "encryption": cfg["encryption"],
                                 }
                             ],
                         }
                     ]
                 },
-                "streamSettings": {
-                    "network": vless_data["type"],
-                    "security": vless_data["security"],
-                },
+                "streamSettings": stream_settings,
             }
-        ],
-    }
-
-    stream_settings = config["outbounds"][0]["streamSettings"]
-
-    if vless_data["security"] == "tls":
-        stream_settings["tlsSettings"] = {
-            "serverName": vless_data["sni"],
-            "fingerprint": vless_data["fp"],
-        }
-        if vless_data["alpn"]:
-            stream_settings["tlsSettings"]["alpn"] = vless_data["alpn"]
-
-    if vless_data["type"] == "tcp" and vless_data["headerType"] == "http":
-        hosts = [h.strip() for h in vless_data["host"].split(",") if h.strip()]
-        stream_settings["tcpSettings"] = {
-            "header": {
-                "type": "http",
-                "request": {
-                    "version": "1.1",
-                    "method": "GET",
-                    "path": [vless_data["path"] or "/"],
-                    "headers": {
-                        "Host": hosts,
-                        "User-Agent": [
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                        ],
-                        "Accept-Encoding": ["gzip, deflate"],
-                        "Connection": ["keep-alive"],
-                        "Pragma": "no-cache",
-                    },
-                },
-            }
-        }
-    elif vless_data["type"] == "ws":
-        stream_settings["wsSettings"] = {
-            "path": vless_data["path"],
-            "headers": {"Host": vless_data["host"]} if vless_data["host"] else {},
-        }
-    elif vless_data["type"] == "xhttp":
-        stream_settings["xhttpSettings"] = {
-            "path": vless_data["path"],
-            "host": vless_data["host"] if vless_data["host"] else vless_data["sni"],
-        }
+        ]
 
     config_filename = os.path.join(BASE_DIR, f"temp_xray_{local_port}.json")
     with open(config_filename, "w", encoding="utf-8") as f:
@@ -383,7 +464,10 @@ def load_configs(filename):
     configs = []
     with open(filename, "r", encoding="utf-8") as f:
         for line in f:
-            parsed = parse_vless(line)
+            s = line.strip()
+            if not s:
+                continue
+            parsed = parse_ss(s) if s.startswith("ss://") else parse_vless(s)
             if parsed:
                 configs.append(parsed)
     return configs
@@ -397,7 +481,7 @@ def main():
 
     configs = load_configs(config_file)
     if not configs:
-        print(f"[!] No valid VLESS configs found in {config_file}", flush=True)
+        print(f"[!] No valid VLESS/Shadowsocks configs found in {config_file}", flush=True)
         return
 
     print(
@@ -460,7 +544,7 @@ if [[ "\${1:-}" == "uninstall" || "\${1:-}" == "--uninstall" || "\${1:-}" == "re
     ip netns del "${NS_NAME}" 2>/dev/null || true
     ip link del tun_vpn 2>/dev/null || true
     ip link del veth_h 2>/dev/null || true
-    rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray*
+    rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray* /tmp/speedtest.tgz
     echo "[+] vtest completely uninstalled."
     exit 0
 fi
@@ -470,8 +554,9 @@ chmod +x "${BIN_LINK}"
 
 echo ""
 echo "[+] Installation completed successfully!"
-echo "    - Put your VLESS links in: ${CONFIG_FILE}"
-echo "    - Run tests:               vtest"
-echo "    - Custom file:             vtest /path/to/file.txt"
-echo "    - Custom Ookla server:     SPEEDTEST_SERVER_ID=44081 vtest"
-echo "    - Uninstall everything:    vtest uninstall"
+echo "    - Put your VLESS/SS links in: ${CONFIG_FILE}"
+echo "    - Run tests:                  vtest"
+echo "    - Custom file:                vtest /path/to/file.txt"
+echo "    - Custom Ookla server:        SPEEDTEST_SERVER_ID=44081 vtest"
+echo "    - Custom fallback proxy:      FALLBACK_PROXY=socks5h://user:pass@ip:port bash vtest.sh"
+echo "    - Uninstall everything:       vtest uninstall"
