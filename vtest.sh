@@ -20,7 +20,7 @@ uninstall_all() {
     ip link del veth_h 2>/dev/null || true
     rm -rf "${INSTALL_DIR}" "${BIN_LINK}" "${TUN2SOCKS_BIN}" "/etc/netns/${NS_NAME}" /tmp/tun2socks* /tmp/xray*
     echo "[+] Completely uninstalled."
-    echo "    (Note: system packages like python3, curl, unzip, iproute2 and /usr/bin/speedtest were kept intact.)"
+    echo "    (Note: system packages like python3, curl, unzip, iproute2 and speedtest binary were kept intact.)"
     exit 0
 }
 
@@ -55,14 +55,17 @@ apt-get install -y curl unzip iproute2 python3 ca-certificates
 echo "[*] Preparing installation directory: ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
 
-echo "[*] Installing official Ookla speedtest CLI (removing snap if present)..."
+echo "[*] Installing official Ookla speedtest CLI..."
 if command -v snap >/dev/null 2>&1 && snap list speedtest >/dev/null 2>&1; then
     snap remove speedtest || true
 fi
 
-if ! command -v speedtest >/dev/null 2>&1 || [[ "$(command -v speedtest)" == *"/snap/"* ]]; then
+if ! command -v speedtest >/dev/null 2>&1 || [[ "$(command -v speedtest)" == *"/snap/"* ]] || speedtest --version 2>&1 | grep -qi "speedtest-cli"; then
+    apt-get remove -y speedtest-cli 2>/dev/null || true
+    rm -f /usr/bin/speedtest
     curl -fSL "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-${ST_ARCH}.tgz" | tar -xz -C /usr/local/bin speedtest
     chmod +x /usr/local/bin/speedtest
+    hash -r
 fi
 echo "    [+] speedtest ready at: $(command -v speedtest)"
 
@@ -310,6 +313,8 @@ def test_single_config(cfg, local_port):
         cleanup_netns()
         run_cmd(f"ip netns add {NS_NAME}", check=True)
         run_cmd(f"ip netns exec {NS_NAME} ip link set lo up", check=True)
+        run_cmd(f"ip netns exec {NS_NAME} sysctl -w net.ipv6.conf.all.disable_ipv6=1")
+        run_cmd(f"ip netns exec {NS_NAME} sysctl -w net.ipv6.conf.default.disable_ipv6=1")
         run_cmd("ip link add veth_h type veth peer name veth_n", check=True)
         run_cmd(f"ip link set veth_n netns {NS_NAME}", check=True)
         run_cmd("ip addr add 10.200.200.1/30 dev veth_h", check=True)
