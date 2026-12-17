@@ -538,6 +538,26 @@ EOF
 
 touch "${CONFIG_FILE}"
 
+echo ""
+echo "[*] Config setup (${CONFIG_FILE})"
+read -r -p "    Do you want to paste your VLESS/SS configs now? [y/N]: " PASTE_CHOICE < /dev/tty || PASTE_CHOICE="n"
+if [[ "${PASTE_CHOICE,,}" == "y" || "${PASTE_CHOICE,,}" == "yes" ]]; then
+    echo "    Paste your configs (one per line). Press ENTER on an empty line (or Ctrl+D) when done:"
+    TMP_CFGS=$(mktemp)
+    while IFS= read -r line < /dev/tty; do
+        [[ -z "$line" ]] && break
+        echo "$line" >> "${TMP_CFGS}"
+    done
+    if [[ -s "${TMP_CFGS}" ]]; then
+        mv "${TMP_CFGS}" "${CONFIG_FILE}"
+        CFG_COUNT=$(grep -cE '^(vless|ss)://' "${CONFIG_FILE}" || true)
+        echo "    [+] Saved ${CFG_COUNT} config(s) to ${CONFIG_FILE}"
+    else
+        rm -f "${TMP_CFGS}"
+        echo "    [*] No configs entered. Keeping existing file."
+    fi
+fi
+
 cat << EOF > "${BIN_LINK}"
 #!/usr/bin/env bash
 if [[ "\${1:-}" == "uninstall" || "\${1:-}" == "--uninstall" || "\${1:-}" == "remove" ]]; then
@@ -554,9 +574,9 @@ chmod +x "${BIN_LINK}"
 
 echo ""
 echo "[+] Installation completed successfully!"
-echo "    - Put your VLESS/SS links in: ${CONFIG_FILE}"
-echo "    - Run tests:                  vtest"
-echo "    - Custom file:                vtest /path/to/file.txt"
-echo "    - Custom Ookla server:        SPEEDTEST_SERVER_ID=44081 vtest"
-echo "    - Custom fallback proxy:      FALLBACK_PROXY=socks5h://user:pass@ip:port bash vtest.sh"
-echo "    - Uninstall everything:       vtest uninstall"
+echo "    - Config file:           ${CONFIG_FILE}"
+echo "    - Run tests:             vtest"
+echo "    - Custom file:           vtest /path/to/file.txt"
+echo "    - Custom Ookla server:   SPEEDTEST_SERVER_ID=44081 vtest"
+echo "    - Custom fallback proxy: FALLBACK_PROXY=socks5h://user:pass@ip:port bash vtest.sh"
+echo "    - Uninstall everything:  vtest uninstall"
