@@ -65,8 +65,14 @@ esac
 
 echo "[*] Installing system dependencies (including python3-requests for cfscanner)..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y curl unzip iproute2 python3 python3-requests python3-socks ca-certificates
+PKGS="curl unzip iproute2 python3 python3-requests python3-socks ca-certificates"
+
+apt-get update -y || true
+if ! apt-get install -y --no-install-recommends ${PKGS}; then
+    echo "    [!] Direct apt-get install failed. Retrying via fallback proxy..."
+    apt-get -o Acquire::http::Proxy="${PROXY_URL}" -o Acquire::https::Proxy="${PROXY_URL}" update -y || true
+    apt-get -o Acquire::http::Proxy="${PROXY_URL}" -o Acquire::https::Proxy="${PROXY_URL}" install -y --no-install-recommends ${PKGS}
+fi
 
 echo "[*] Preparing installation directory: ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
