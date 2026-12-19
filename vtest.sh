@@ -547,6 +547,7 @@ EOF
 echo "[*] Creating/updating cfscanner.py (Cloudflare Clean IP Scanner)..."
 cat << 'EOF' > "${SCANNER_FILE}"
 import os
+import sys
 import csv
 import json
 import time
