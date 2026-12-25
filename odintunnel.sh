@@ -24,7 +24,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.2.0"
+APP_VERSION="3.2.1"
 
 CONF_FILE="/etc/odin-tunnel.conf"
 STATE_DIR="/var/lib/odin-tunnel"
@@ -3256,7 +3256,7 @@ token_test_foreign() {
     clean_ipt_by_tag "$TEST_COMMENT"
     open_test_port_rules_foreign
 
-    printf '\nRunning Odin Tunnel v3.2 realistic pre-flight diagnostics...\n\n'
+    printf '\nRunning Odin Tunnel v3.2.1 realistic pre-flight diagnostics...\n\n'
 
     python3 - "$APP_VERSION" "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_SPORT_PROBE" "$T_P_GUE" "$T_WG_PAIRS" "$T_AWG_PAIRS" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" "$loc_rule0" "$loc_offload" <<'PYEOF' || true
 import json
@@ -3343,7 +3343,7 @@ def build_raw_tcp(src_ip, dst_ip, sport, dst_port, seq, mode="S", ip_id=1000, us
     else:
         raise ValueError(f"Unsupported TCP mode: {mode}")
 
-    opts = REAL_TCP_OPTS if use_options else b""
+    opts = REAL_TCP_OPTS if (use_options and mode in ("S", "SA")) else b""
     doff = ((20 + len(opts)) // 4) << 4
     tcp_zero = struct.pack("!HHLLBBHHH", sport, dst_port, seq & 0xFFFFFFFF, ack, doff, flags, 32120, 0, 0) + opts
     pseudo = struct.pack("!4s4sBBH", src_b, dst_b, 0, socket.IPPROTO_TCP, len(tcp_zero) + len(payload))
@@ -3535,7 +3535,7 @@ def test_wg_awg_pair(kind, ir_p, kh_p, pair_id, is_awg=False):
             pkt = hdr.ljust(128, b"\x52")[:128]
             t0 = time.monotonic()
             s.sendto(pkt, (ir_ip, ir_p))
-            deadline = t0 + 0.9
+            deadline = t0 + 1.2
             got = False
             while time.monotonic() < deadline:
                 s.settimeout(max(0.05, deadline - time.monotonic()))
@@ -3669,6 +3669,47 @@ try:
                 time.sleep(spacing)
         return expected
 
+    def send_tcp_spread(group_name, src_ip, dst_ports, total_count, mode="S", fixed_sport=None, use_options=False, payload_len=0, spacing=0.35):
+        expected = []
+        if not dst_ports:
+            return expected
+        for i in range(total_count):
+            dp = dst_ports[i % len(dst_ports)]
+            expected.extend(send_tcp_batch(
+                f"{group_name}_{dp}", src_ip, dp, count=1,
+                mode=mode, fixed_sport=fixed_sport, use_options=use_options,
+                payload_len=payload_len, spacing=0,
+            ))
+            if i + 1 < total_count:
+                time.sleep(spacing)
+        return expected
+
+    def send_udp_spread(group_name, src_ip, dst_ports, total_count, payload_len, spacing=0.32):
+        expected = []
+        if not dst_ports:
+            return expected
+        for i in range(total_count):
+            dp = dst_ports[i % len(dst_ports)]
+            expected.extend(send_udp_batch(
+                f"{group_name}_{dp}", src_ip, dp, count=1,
+                payload_len=payload_len, spacing=0,
+            ))
+            if i + 1 < total_count:
+                time.sleep(spacing)
+        return expected
+
+    def match_tcp_detail(elist, seen_set, min_len=0):
+        hits = 0
+        ok_ports = []
+        miss_ports = []
+        for dst_p, s_ip, m, seq, plen in elist:
+            if any(x[0] == dst_p and x[1] == s_ip and x[2] == m and x[3] == seq and x[4] >= min_len for x in seen_set):
+                hits += 1
+                ok_ports.append(dst_p)
+            else:
+                miss_ports.append(dst_p)
+        return hits, len(elist), ok_ports, miss_ports
+
     def unpack_tcp_seen(ev_obj):
         out = set()
         for row in ev_obj.get("tcp", []):
@@ -3717,45 +3758,49 @@ try:
     secondary_port = ranked_open[1] if len(ranked_open) >= 2 else None
 
     ctrl_sa_hits = (0, 0)
+    ctrl_pa_hits = (0, 0)
     ctrl_udp_hits = (0, 0)
     spoof_matrix = {}
     sport_results = {}
+    sport_details = {}
     neighbor_ip = compute_ir_neighbor(ir_ip)
+    spread_ports = ranked_open[:4] if ranked_open else ([primary_port] if primary_port is not None else [])
+    spread_count = max(4, len(spread_ports)) if spread_ports else 0
 
-    # --- [2/4] Realistic Multi-Vector Spoofing Matrix ---
+    # --- [2/4] Realistic Multi-Vector Spoofing Matrix (multi-dport spread avoids single-bucket ECMP false FAIL) ---
     if primary_port is not None:
-        print(f"[2/4] Testing realistic spoofing matrix on port {primary_port} (options SYN-ACK, 1200B PSH+ACK, ECMP) ...", flush=True)
+        print(f"[2/4] Testing realistic spoofing matrix across open port(s) {spread_ports} (no single-bucket ECMP bias) ...", flush=True)
         rpc({"cmd": "reset_events"})
         exp_tcp = {}
         exp_udp = {}
 
-        # Non-spoofed controls for SYN-ACK (w/ options) and UDP
-        exp_tcp["ctrl_sa"] = send_tcp_batch("ctrl_sa", local_ip, primary_port, count=3, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.35)
-        exp_udp["ctrl_udp"] = send_udp_batch("ctrl_udp", local_ip, primary_port, count=3, payload_len=27, spacing=0.30)
+        # Non-spoofed controls for SYN-ACK (w/ real opts), 1200B PSH+ACK (clean no-opts), and UDP
+        exp_tcp["ctrl_sa"] = send_tcp_spread("ctrl_sa", local_ip, spread_ports, total_count=min(4, max(3, len(spread_ports))), mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.30)
+        exp_tcp["ctrl_pa"] = send_tcp_spread("ctrl_pa", local_ip, spread_ports, total_count=min(4, max(3, len(spread_ports))), mode="PA", fixed_sport=sport_probes[0], use_options=False, payload_len=1200, spacing=0.35)
+        exp_udp["ctrl_udp"] = send_udp_spread("ctrl_udp", local_ip, spread_ports, total_count=min(4, max(3, len(spread_ports))), payload_len=27, spacing=0.28)
 
-        # External 1.2.3.4: SYN, SYN-ACK w/ real options on actual Xray sport(s), ECMP var sport, 1200B PSH+ACK, UDP
-        exp_tcp["ext_syn"] = send_tcp_batch("ext_syn", "1.2.3.4", primary_port, count=3, mode="S", spacing=0.38)
+        # External 1.2.3.4 (spread across all open dports so fixed sport is not trapped on one ECMP hash bucket)
+        exp_tcp["ext_syn"] = send_tcp_spread("ext_syn", "1.2.3.4", spread_ports, total_count=spread_count, mode="S", spacing=0.35)
         for sp in sport_probes:
-            exp_tcp[f"ext_sa_sp_{sp}"] = send_tcp_batch(f"ext_sa_{sp}", "1.2.3.4", primary_port, count=3, mode="SA", fixed_sport=sp, use_options=True, spacing=0.38)
-        exp_tcp["ext_sa_var"] = send_tcp_batch("ext_sa_var", "1.2.3.4", primary_port, count=4, mode="SA", fixed_sport=None, use_options=True, spacing=0.38)
-        exp_tcp["ext_pa_1200"] = send_tcp_batch("ext_pa_1200", "1.2.3.4", primary_port, count=3, mode="PA", fixed_sport=sport_probes[0], use_options=True, payload_len=1200, spacing=0.45)
-        if secondary_port is not None:
-            exp_tcp["ext_syn_p2"] = send_tcp_batch("ext_syn_p2", "1.2.3.4", secondary_port, count=3, mode="S", spacing=0.38)
-        exp_udp["ext_udp"] = send_udp_batch("ext_udp", "1.2.3.4", primary_port, count=3, payload_len=29, spacing=0.35)
+            exp_tcp[f"ext_sa_sp_{sp}"] = send_tcp_spread(f"ext_sa_{sp}", "1.2.3.4", spread_ports, total_count=spread_count, mode="SA", fixed_sport=sp, use_options=True, spacing=0.35)
+        exp_tcp["ext_sa_var"] = send_tcp_spread("ext_sa_var", "1.2.3.4", spread_ports, total_count=spread_count, mode="SA", fixed_sport=None, use_options=True, spacing=0.35)
+        exp_tcp["ext_pa_1200"] = send_tcp_spread("ext_pa_1200", "1.2.3.4", spread_ports, total_count=spread_count, mode="PA", fixed_sport=sport_probes[0], use_options=False, payload_len=1200, spacing=0.40)
+        exp_udp["ext_udp"] = send_udp_spread("ext_udp", "1.2.3.4", spread_ports, total_count=spread_count, payload_len=29, spacing=0.32)
 
-        # Iran /24 neighbor spoof
-        exp_tcp["nbr_syn"] = send_tcp_batch("nbr_syn", neighbor_ip, primary_port, count=3, mode="S", spacing=0.38)
-        exp_tcp["nbr_sa"] = send_tcp_batch("nbr_sa", neighbor_ip, primary_port, count=3, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.38)
-        exp_udp["nbr_udp"] = send_udp_batch("nbr_udp", neighbor_ip, primary_port, count=3, payload_len=31, spacing=0.35)
+        # Iran /24 neighbor spoof (spread across open dports -- tests same-subnet Iran source & real sport)
+        exp_tcp["nbr_syn"] = send_tcp_spread("nbr_syn", neighbor_ip, spread_ports, total_count=spread_count, mode="S", spacing=0.35)
+        exp_tcp["nbr_sa"] = send_tcp_spread("nbr_sa", neighbor_ip, spread_ports, total_count=spread_count, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.35)
+        exp_tcp["nbr_pa_1200"] = send_tcp_spread("nbr_pa_1200", neighbor_ip, spread_ports, total_count=spread_count, mode="PA", fixed_sport=sport_probes[0], use_options=False, payload_len=1200, spacing=0.40)
+        exp_udp["nbr_udp"] = send_udp_spread("nbr_udp", neighbor_ip, spread_ports, total_count=spread_count, payload_len=31, spacing=0.32)
 
         # Optional cross-DC Iran server IP(s)
         for idx, eip in enumerate(extra_ips):
-            print(f"      Testing cross-DC Iran-source spoof: {eip} -> {ir_ip}:{primary_port} ...", flush=True)
-            exp_tcp[f"ex{idx}_syn"] = send_tcp_batch(f"ex{idx}_syn", eip, primary_port, count=3, mode="S", spacing=0.38)
-            exp_tcp[f"ex{idx}_sa_fix"] = send_tcp_batch(f"ex{idx}_sa_fix", eip, primary_port, count=4, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.38)
-            exp_tcp[f"ex{idx}_sa_var"] = send_tcp_batch(f"ex{idx}_sa_var", eip, primary_port, count=4, mode="SA", fixed_sport=None, use_options=True, spacing=0.38)
-            exp_tcp[f"ex{idx}_pa_1200"] = send_tcp_batch(f"ex{idx}_pa_1200", eip, primary_port, count=3, mode="PA", fixed_sport=sport_probes[0], use_options=True, payload_len=1200, spacing=0.45)
-            exp_udp[f"ex{idx}_udp"] = send_udp_batch(f"ex{idx}_udp", eip, primary_port, count=3, payload_len=33 + (idx % 5), spacing=0.35)
+            print(f"      Testing cross-DC Iran-source spoof: {eip} -> {ir_ip} across {spread_ports} ...", flush=True)
+            exp_tcp[f"ex{idx}_syn"] = send_tcp_spread(f"ex{idx}_syn", eip, spread_ports, total_count=spread_count, mode="S", spacing=0.35)
+            exp_tcp[f"ex{idx}_sa_fix"] = send_tcp_spread(f"ex{idx}_sa_fix", eip, spread_ports, total_count=spread_count, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.35)
+            exp_tcp[f"ex{idx}_sa_var"] = send_tcp_spread(f"ex{idx}_sa_var", eip, spread_ports, total_count=spread_count, mode="SA", fixed_sport=None, use_options=True, spacing=0.35)
+            exp_tcp[f"ex{idx}_pa_1200"] = send_tcp_spread(f"ex{idx}_pa_1200", eip, spread_ports, total_count=spread_count, mode="PA", fixed_sport=sport_probes[0], use_options=False, payload_len=1200, spacing=0.40)
+            exp_udp[f"ex{idx}_udp"] = send_udp_spread(f"ex{idx}_udp", eip, spread_ports, total_count=spread_count, payload_len=33 + (idx % 5), spacing=0.32)
 
         time.sleep(2.4)
         ev_sp = rpc({"cmd": "get_events"})
@@ -3763,15 +3808,18 @@ try:
         u_seen = {tuple(x) for x in ev_sp.get("udp", [])}
 
         for k, elist in exp_tcp.items():
-            min_l = 1150 if "pa_1200" in k else 0
-            hits = match_tcp(elist, t_seen, min_len=min_l)
+            min_l = 1150 if ("pa_1200" in k or k == "ctrl_pa") else 0
+            hits, tot, ok_p, miss_p = match_tcp_detail(elist, t_seen, min_len=min_l)
             if k == "ctrl_sa":
-                ctrl_sa_hits = hits
+                ctrl_sa_hits = (hits, tot)
+            elif k == "ctrl_pa":
+                ctrl_pa_hits = (hits, tot)
             elif k.startswith("ext_sa_sp_"):
                 sp_num = int(k.split("ext_sa_sp_", 1)[1])
-                sport_results[sp_num] = hits
+                sport_results[sp_num] = (hits, tot)
+                sport_details[sp_num] = (ok_p, miss_p)
             else:
-                spoof_matrix[k] = hits
+                spoof_matrix[k] = (hits, tot)
         for k, elist in exp_udp.items():
             hits = (sum(1 for x in elist if x in u_seen), len(elist))
             if k == "ctrl_udp":
@@ -3846,24 +3894,47 @@ try:
     ext_syn = spoof_matrix.get("ext_syn", (0, 0))
     ext_sa_var = spoof_matrix.get("ext_sa_var", (0, 0))
     ext_pa_1200 = spoof_matrix.get("ext_pa_1200", (0, 0))
-    ext_syn_p2 = spoof_matrix.get("ext_syn_p2", None)
     ext_udp = spoof_matrix.get("ext_udp", (0, 0))
     nbr_syn = spoof_matrix.get("nbr_syn", (0, 0))
     nbr_sa = spoof_matrix.get("nbr_sa", (0, 0))
+    nbr_pa_1200 = spoof_matrix.get("nbr_pa_1200", (0, 0))
     nbr_udp = spoof_matrix.get("nbr_udp", (0, 0))
 
     primary_sp = sport_probes[0]
     ext_sa_primary = sport_results.get(primary_sp, (0, 0))
-    any_sa_ok = any(h[0] > 0 for h in sport_results.values()) or ext_sa_var[0] > 0
-    syn_ok = ext_syn[0] > 0 or (ext_syn_p2 is not None and ext_syn_p2[0] > 0)
-    large_ok = ext_pa_1200[0] > 0
+    ext_any_sa = any(h[0] > 0 for h in sport_results.values()) or ext_sa_var[0] > 0
+    ext_any_syn = ext_syn[0] > 0
+    ext_pa_ok = ext_pa_1200[0] > 0
+    nbr_sa_ok = nbr_sa[0] > 0
+    nbr_pa_ok = nbr_pa_1200[0] > 0
 
-    ecmp_warn = False
-    if ext_sa_primary[1] > 0 and ext_sa_var[1] > 0:
-        if (ext_sa_primary[0] >= 3 and ext_sa_var[0] < ext_sa_var[1]) or (ext_sa_primary[0] == 0 and ext_sa_var[0] > 0):
-            ecmp_warn = True
+    ex_any_sa_ok = any(
+        spoof_matrix.get(f"ex{i}_sa_fix", (0, 0))[0] > 0 or spoof_matrix.get(f"ex{i}_sa_var", (0, 0))[0] > 0
+        for i in range(len(extra_ips))
+    )
+    ex_any_pa_ok = any(spoof_matrix.get(f"ex{i}_pa_1200", (0, 0))[0] > 0 for i in range(len(extra_ips)))
 
-    # Score tunnel modes
+    any_syn_ok = ext_any_syn or nbr_syn[0] > 0 or any(spoof_matrix.get(f"ex{i}_syn", (0, 0))[0] > 0 for i in range(len(extra_ips)))
+    any_sa_ok = ext_any_sa or nbr_sa_ok or ex_any_sa_ok
+    any_pa_ok = ext_pa_ok or nbr_pa_ok or ex_any_pa_ok
+    primary_sp_ok = (ext_sa_primary[0] > 0) or (nbr_sa[0] > 0) or any(
+        spoof_matrix.get(f"ex{i}_sa_fix", (0, 0))[0] > 0 for i in range(len(extra_ips))
+    )
+
+    ext_lossy = (
+        (ext_sa_var[1] > 0 and 0 < ext_sa_var[0] < ext_sa_var[1])
+        or (ext_syn[1] > 0 and 0 < ext_syn[0] < ext_syn[1])
+        or (ext_sa_primary[1] > 0 and 0 < ext_sa_primary[0] < ext_sa_primary[1])
+        or (ext_any_sa and (ext_sa_primary[0] == 0 or ext_pa_1200[0] == 0))
+    )
+    ext_filtered_while_nbr_ok = (not ext_any_sa or not ext_pa_ok or ext_sa_primary[0] == 0) and (nbr_sa_ok and nbr_pa_ok)
+    ext_clean = (
+        ext_syn[0] >= max(1, ext_syn[1] - 1)
+        and ext_sa_primary[0] >= max(1, ext_sa_primary[1] - 1)
+        and ext_sa_var[0] >= max(1, ext_sa_var[1] - 1)
+        and ext_pa_1200[0] >= max(1, ext_pa_1200[1] - 1)
+    ) if ext_syn[1] > 0 else False
+
     best_gue = None
     gue_scored = []
     for p in gue_ports:
@@ -3888,7 +3959,6 @@ try:
 
     def pick_best_pair(plist):
         ok_list = [x for x in plist if not x.get("skip") and x.get("ok")]
-        # Prefer asymmetric? No, prefer highest score then lowest RTT; ties slightly prefer asymmetric for DPI resilience
         ok_list.sort(key=lambda x: (-x["hs_ok"], -x["sust_ok"], 0 if x["ir_p"] != x["kh_p"] else 1, x["avg_ms"] if x["avg_ms"] is not None else 9999.0))
         return ok_list[0] if ok_list else None
 
@@ -3898,7 +3968,6 @@ try:
     awg_sym_fail = any((not x.get("skip")) and x["ir_p"] == x["kh_p"] and not x["ok"] for x in awg_pair_res)
     wg_asym_ok = any((not x.get("skip")) and x["ir_p"] != x["kh_p"] and x["ok"] for x in wg_pair_res)
     awg_asym_ok = any((not x.get("skip")) and x["ir_p"] != x["kh_p"] and x["ok"] for x in awg_pair_res)
-
     ipip_ok = kh_recv["ipip"] > 0
 
     lines = []
@@ -3910,9 +3979,9 @@ try:
         lines.append("  Environment & Local Notices:")
         if loc_rule0:
             lines.append("    ! Foreign currently has '0: from all lookup local' (normal if no WG/AWG DSR active yet;")
-            lines.append("      v3.2 setup now verifies its removal strictly).")
+            lines.append("      v3.2.1 setup strictly verifies its removal).")
         if "tx-checksumming: on" in loc_offload:
-            lines.append("    i Foreign NIC has tx-checksumming ON (if live DSR stalls later, test ethtool -K <nic> tx off).")
+            lines.append("    i Foreign NIC has tx-checksumming ON (if live DSR stalls, test ethtool -K <nic> tx off).")
         for e in raw_errors[:4]:
             lines.append(f"    ! {e}")
         for b in busy_ports:
@@ -3934,25 +4003,31 @@ try:
         lines.append(f"    {st} TCP SYN    port {p:<5} : {c}/3 received -- {note}")
     if primary_port is not None:
         sa_note = "OPEN" if ctrl_sa_hits[0] >= 2 else ("LOSSY" if ctrl_sa_hits[0] == 1 else "BLOCKED (path filters SYN-ACK!)")
-        lines.append(f"    {tag_for(*ctrl_sa_hits)} TCP SYNACK port {primary_port:<5} : {fmt_hits(ctrl_sa_hits)} received -- {sa_note} (w/ TCP opts)")
+        pa_note = "OPEN" if ctrl_pa_hits[0] >= 2 else ("LOSSY" if ctrl_pa_hits[0] == 1 else "BLOCKED (MTU/path drops 1200B TCP!)")
         u_note = "OPEN" if ctrl_udp_hits[0] >= 2 else ("LOSSY" if ctrl_udp_hits[0] == 1 else "BLOCKED/FILTERED")
-        lines.append(f"    {tag_for(*ctrl_udp_hits)} UDP        port {primary_port:<5} : {fmt_hits(ctrl_udp_hits)} received -- {u_note}")
+        lines.append(f"    {tag_for(*ctrl_sa_hits)} TCP SYNACK spread  : {fmt_hits(ctrl_sa_hits)} received -- {sa_note} (w/ TCP opts)")
+        lines.append(f"    {tag_for(*ctrl_pa_hits)} TCP 1200B  spread  : {fmt_hits(ctrl_pa_hits)} received -- {pa_note} (no SYN opts)")
+        lines.append(f"    {tag_for(*ctrl_udp_hits)} UDP        spread  : {fmt_hits(ctrl_udp_hits)} received -- {u_note}")
 
     lines.append("------------------------------------------------------------------------")
-    lines.append(f"  [B] REALISTIC DSR SPOOFING MATRIX (Primary dst port: {primary_port if primary_port else 'N/A'})")
+    lines.append(f"  [B] REALISTIC DSR SPOOFING MATRIX (spread across dports: {spread_ports})")
     if primary_port is None:
         lines.append("    [SKIP] No candidate spoof port passed CONTROL.")
     else:
-        lines.append(f"    External 1.2.3.4 TCP SYN                  : {tag_for(*ext_syn)} {fmt_hits(ext_syn)}")
+        lines.append(f"    External 1.2.3.4 TCP SYN                  : {tag_for(*ext_syn, warn_only=(nbr_syn[0]>0))} {fmt_hits(ext_syn)}")
         for sp in sport_probes:
             h = sport_results[sp]
-            lines.append(f"    External 1.2.3.4 TCP SYN-ACK (sp={sp:<5}) : {tag_for(*h)} {fmt_hits(h)}  (real MSS/SACK/WS opts)")
-        lines.append(f"    External 1.2.3.4 TCP SYN-ACK (var sport)  : {tag_for(*ext_sa_var)} {fmt_hits(ext_sa_var)}  (ECMP check)")
-        lines.append(f"    External 1.2.3.4 TCP PSH+ACK (1200B data) : {tag_for(*ext_pa_1200)} {fmt_hits(ext_pa_1200)}  (MTU/DPI large pkt)")
-        if ext_syn_p2 is not None:
-            lines.append(f"    External 1.2.3.4 TCP SYN (p2={secondary_port:<5})       : {tag_for(*ext_syn_p2)} {fmt_hits(ext_syn_p2)}")
-        lines.append(f"    External 1.2.3.4 UDP                      : {tag_for(*ext_udp, warn_only=(ctrl_udp_hits[0]==0))} {fmt_hits(ext_udp)}")
-        lines.append(f"    Iran /24 ({neighbor_ip:<15}) SYN/SA/UDP    : {fmt_hits(nbr_syn)} / {fmt_hits(nbr_sa)} / {fmt_hits(nbr_udp)}  (0/3 often LAN uRPF)")
+            ok_p, miss_p = sport_details.get(sp, ([], []))
+            d_note = ""
+            if 0 < h[0] < h[1]:
+                d_note = f" (ok={ok_p} drop={miss_p})"
+            elif h[0] == 0 and nbr_sa[0] > 0 and sp == primary_sp:
+                d_note = " (1.2.3.4 only -- Iran /24 passed!)"
+            lines.append(f"    External 1.2.3.4 TCP SYN-ACK (sp={sp:<5}) : {tag_for(*h, warn_only=(nbr_sa[0]>0))} {fmt_hits(h)}{d_note}")
+        lines.append(f"    External 1.2.3.4 TCP SYN-ACK (var sport)  : {tag_for(*ext_sa_var, warn_only=(nbr_sa[0]>0))} {fmt_hits(ext_sa_var)}  (ECMP check)")
+        lines.append(f"    External 1.2.3.4 TCP PSH+ACK (1200B clean): {tag_for(*ext_pa_1200, warn_only=(nbr_pa_1200[0]>0))} {fmt_hits(ext_pa_1200)}  (MTU/DPI large pkt)")
+        lines.append(f"    External 1.2.3.4 UDP                      : {tag_for(*ext_udp, warn_only=(ctrl_udp_hits[0]==0 or nbr_udp[0]>0))} {fmt_hits(ext_udp)}")
+        lines.append(f"    Iran /24 ({neighbor_ip:<15}) SYN/SA/1200/UDP : {fmt_hits(nbr_syn)} / {fmt_hits(nbr_sa)} / {fmt_hits(nbr_pa_1200)} / {fmt_hits(nbr_udp)}  (sp={primary_sp})")
 
         for idx, eip in enumerate(extra_ips):
             es = spoof_matrix.get(f"ex{idx}_syn", (0, 0))
@@ -3960,10 +4035,8 @@ try:
             eav = spoof_matrix.get(f"ex{idx}_sa_var", (0, 0))
             epa = spoof_matrix.get(f"ex{idx}_pa_1200", (0, 0))
             eu = spoof_matrix.get(f"ex{idx}_udp", (0, 0))
-            est = "[PASS]" if (eaf[0] >= 2 and eav[0] >= 3 and epa[0] >= 2) else ("[WARN]" if (es[0] > 0 or eaf[0] > 0 or eav[0] > 0) else "[FAIL]")
+            est = "[PASS]" if (eaf[0] >= max(1, eaf[1]-1) and eav[0] >= max(1, eav[1]-1) and epa[0] >= max(1, epa[1]-1)) else ("[WARN]" if (es[0] > 0 or eaf[0] > 0 or eav[0] > 0) else "[FAIL]")
             lines.append(f"    Cross-DC {eip:<15} : {est} SYN {fmt_hits(es)} | SA-fix {fmt_hits(eaf)} | SA-var {fmt_hits(eav)} | 1200B {fmt_hits(epa)} | UDP {fmt_hits(eu)}")
-            if eaf[1] > 0 and eav[1] > 0 and ((eaf[0] >= 3 and eav[0] < eav[1]) or (eaf[0] == 0 and eav[0] > 0)):
-                ecmp_warn = True
 
     lines.append("------------------------------------------------------------------------")
     lines.append("  [C] TUNNEL PROTOCOLS (EXACT BOUND PORT PAIRS + REAL BURSTS)")
@@ -3996,7 +4069,7 @@ try:
     def render_pairs(title, plist):
         lines.append(f"    {title}")
         if not plist:
-            lines.append("      [SKIP] (requires v3.2 Iran agent)")
+            lines.append("      [SKIP] (requires v3.2+ Iran agent)")
             return
         for x in plist:
             kind_lbl = "SYM " if x["ir_p"] == x["kh_p"] else "ASYM"
@@ -4021,21 +4094,35 @@ try:
     lines.append("------------------------------------------------------------------------")
     lines.append("  [D] HONEST VERDICT & RECOMMENDED CONFIG")
 
-    blockers = []
+    hard_blockers = []
+    warnings = []
+
     if primary_port is None:
-        blockers.append("No spoof test port passed non-spoofed CONTROL (upstream firewall blocks test ports).")
+        hard_blockers.append("No spoof test port passed non-spoofed CONTROL (upstream firewall blocks test ports).")
     else:
-        if not syn_ok and not any_sa_ok:
-            blockers.append("External spoof (1.2.3.4) failed both SYN and SYN-ACK (Foreign DC likely enforces uRPF).")
-        elif syn_ok and not any_sa_ok:
+        if not any_syn_ok and not any_sa_ok:
+            hard_blockers.append("All spoofed sources (1.2.3.4, Iran /24, cross-DC) failed SYN and SYN-ACK (likely uRPF).")
+        elif any_syn_ok and not any_sa_ok:
             if ctrl_sa_hits[0] == 0:
-                blockers.append("Even NON-SPOOFED TCP SYN-ACK failed (path drops inbound SYN-ACK packets!).")
+                hard_blockers.append("Even NON-SPOOFED TCP SYN-ACK failed (path drops inbound SYN-ACK packets!).")
             else:
-                blockers.append("Spoofed SYN passed, but spoofed SYN-ACK (w/ real opts) FAILED (anti-reflection filter!).")
-        if any_sa_ok and ext_sa_primary[0] == 0:
-            blockers.append(f"SYN-ACK failed specifically on your Xray sport={primary_sp} (switch Xray to an open port!).")
-        if any_sa_ok and not large_ok:
-            blockers.append("Large spoofed TCP PSH+ACK (1200B) failed (MTU/MSS/DPI drop on real data packets!).")
+                hard_blockers.append("Spoofed SYN passed, but ALL spoofed SYN-ACK probes (1.2.3.4 & Iran /24) got 0!")
+        elif any_sa_ok and not primary_sp_ok:
+            hard_blockers.append(f"SYN-ACK failed across ALL sources & open dports on Xray sport={primary_sp} (change Xray port!).")
+
+        if any_sa_ok and not any_pa_ok:
+            if ctrl_pa_hits[0] == 0:
+                warnings.append("Even NON-SPOOFED 1200B TCP PSH+ACK failed control (check path MTU / MSS).")
+            else:
+                hard_blockers.append("ALL spoofed 1200B PSH+ACK probes (1.2.3.4 & Iran /24) failed (large-packet/DPI drop!).")
+
+        if ext_filtered_while_nbr_ok:
+            warnings.append(f"1.2.3.4 was filtered/partial, while Iran /24 ({neighbor_ip}) PASSED SYN-ACK & 1200B data (1.2.3.4 is likely rate-limited/filtered on this path).")
+        elif ext_lossy and not ext_clean:
+            warnings.append("External 1.2.3.4 showed partial/ECMP loss across open ports -- monitor live packet loss.")
+
+        if nbr_syn[0] == 0 and nbr_sa[0] == 0 and ext_any_sa:
+            warnings.append(f"Iran /24 neighbor ({neighbor_ip}) got 0/N (often normal due to Iran DC LAN uRPF, verify with Canary!).")
 
     working_recs = []
     if best_awg:
@@ -4050,21 +4137,23 @@ try:
         lbl = "Advanced GUE / udp2raw (Mode 2)" + ("" if best_tcp[5] else " [WARN: 2KB bulk failed]")
         working_recs.append((lbl, f"TCP {best_tcp[3]}", "1280", best_tcp[4]))
 
-    if blockers:
-        lines.append("    [FAIL] PRE-FLIGHT FOUND BLOCKER(S):")
-        for b in blockers:
+    if hard_blockers:
+        lines.append("    [FAIL] PRE-FLIGHT FOUND HARD BLOCKER(S):")
+        for b in hard_blockers:
             lines.append(f"      X {b}")
     elif not working_recs:
         lines.append("    [FAIL] Spoofing pre-flight passed, but NO tunnel mode/pair passed burst + sustained checks.")
+    elif warnings:
+        lines.append("    [WARN - LIKELY USABLE, VERIFY WITH CANARY] Core spoofing + tunnel passed with caveats:")
+        for w in warnings:
+            lines.append(f"      ! {w}")
     else:
-        lines.append("    [PASS - PRE-FLIGHT ONLY] External spoofing + real-option SYN-ACK + 1200B data + tunnel OK.")
+        lines.append("    [PASS - PRE-FLIGHT ONLY] Spoofing (1.2.3.4 + Iran /24) + SYN-ACK + 1200B + tunnel OK.")
 
     if awg_sym_fail and awg_asym_ok:
         lines.append("    * IMPORTANT: AmneziaWG SYMMETRIC (sport==dport) DROPPED, while ASYMMETRIC PASSED!")
     if wg_sym_fail and wg_asym_ok:
         lines.append("    * IMPORTANT: WireGuard SYMMETRIC (sport==dport) DROPPED, while ASYMMETRIC PASSED!")
-    if ecmp_warn:
-        lines.append("    ! ECMP WARNING: Fixed vs varying sport SYN-ACK differed -- multi-uplink drops likely!")
 
     for idx, eip in enumerate(extra_ips):
         es = spoof_matrix.get(f"ex{idx}_syn", (0, 0))
@@ -4073,24 +4162,20 @@ try:
         epa = spoof_matrix.get(f"ex{idx}_pa_1200", (0, 0))
         if es[0] == 0 and eaf[0] == 0 and eav[0] == 0:
             lines.append(f"    ! CROSS-DC BLOCKER: Spoofed source {eip} got 0 packets through!")
-        elif eaf[0] >= 2 and eav[0] >= 3 and epa[0] >= 2:
+        elif eaf[0] >= max(1, eaf[1]-1) and eav[0] >= max(1, eav[1]-1) and epa[0] >= max(1, epa[1]-1):
             lines.append(f"    + CROSS-DC OK: Spoofed source {eip} passed SYN-ACK (fix/var) + 1200B data.")
         else:
-            lines.append(f"    ! CROSS-DC LOSSY: Spoofed source {eip} had partial loss (fix {fmt_hits(eaf)}, var {fmt_hits(eav)}, 1200B {fmt_hits(epa)}).")
+            lines.append(f"    ! CROSS-DC LOSSY: Spoofed source {eip} partial (fix {fmt_hits(eaf)}, var {fmt_hits(eav)}, 1200B {fmt_hits(epa)}).")
 
-    if working_recs and not blockers:
+    if working_recs and not hard_blockers:
         rec_mode, rec_port, rec_mss, rec_rtt = working_recs[0]
         rtt_str = f", ~{rec_rtt} ms" if rec_rtt is not None else ""
         lines.append(f"    * BEST CHOICE  : {rec_mode} | {rec_port}{rtt_str} | MSS: {rec_mss}")
         if len(working_recs) > 1:
             alts = ", ".join(f"{m} ({pt})" for m, pt, _, _ in working_recs[1:])
             lines.append(f"    * Alternatives : {alts}")
-
-    if not blockers and working_recs:
-        lines.append("    * REALITY CHECK: A 2-node test CANNOT prove src=" + ir_ip + " returns to real Iran")
-        lines.append("                     client ISPs (self-spoof is dropped as LAND attack). After setup,")
-        lines.append("                     run Menu 5 -> Option 3 (Live End-to-End DSR Canary) from a real")
-        lines.append("                     mobile/home client or 2nd Iran server to CONFIRM!")
+        lines.append("    * REALITY CHECK: Confirm real client return path (src=" + ir_ip + ") using")
+        lines.append("                     Menu 5 -> Option 3 (Live End-to-End DSR Canary Proof)!")
 
     if blocked_ports:
         lines.append(f"    * Blocked spoof dst port(s): {', '.join(str(p) for p in blocked_ports)}")
