@@ -11,23 +11,28 @@ set -euo pipefail
 #   4. AmneziaWG DSR      (Obfuscated anti-DPI WireGuard with policy-routed DSR)
 #
 # Features:
-#   - Auto self-installer: installs to /usr/local/sbin/odin-tunnel.sh and creates
-#     global CLI commands `odin-tunnel` and `odintunnel` on first run
-#   - High-Traffic DSR & Kernel Optimization Engine (persistent BBR + fq, 64MB
-#     TCP/UDP buffers, high-PPS backlog/budget, RPS multi-core steering, NIC
-#     txqueuelen, Foreign offload guard, 1M file descriptors, MSS 1200 default)
+#   - Full Multi-Tunnel DSR Engine: N-Iran -> 1-Foreign, 1-Iran -> N-Foreign,
+#     or multiple independent tunnels on the same server pair (isolated slots,
+#     interfaces, /30 subnets, marks, routing tables, iptables tags & udp2raw)
+#   - Seamless migration from v3.x single-tunnel /etc/odin-tunnel.conf
+#   - Auto self-installer: /usr/local/sbin/odin-tunnel.sh + global `odin-tunnel`
+#   - High-Traffic DSR & Kernel Optimization Engine (BBR + fq, 64MB buffers,
+#     high-PPS backlog/budget, RPS multi-core steering, offload guard, MSS 1200)
 #   - One-token setup (ODIN1:) with symmetric OR asymmetric tunnel ports
 #   - Realistic Pre-Flight diagnostics (ODINT3:, backward-compatible with ODINT2/1)
 #   - Live End-to-End DSR Canary HTTP proof (real kernel TCP + MSS + bandwidth split)
 #   - Automated AmneziaWG DKMS compatibility patching (Linux < 6.2 timer_delete)
 #   - Automatic direct-to-proxy fallback for apt, Launchpad PPA, GPG & downloads
-#   - Safe legacy cleanup for dsr-gue / dsr-tunnel-manager installations
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.3.1"
+APP_VERSION="4.0.0"
 
-CONF_FILE="/etc/odin-tunnel.conf"
+LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
+CONF_DIR="/etc/odin-tunnel"
+TUNNELS_DIR="${CONF_DIR}/tunnels"
+GLOBAL_CONF="${CONF_DIR}/global.conf"
+CONF_FILE=""
 STATE_DIR="/var/lib/odin-tunnel"
 SYSCTL_BAK="${STATE_DIR}/orig.sysctl"
 INSTALL_BIN="/usr/local/sbin/odin-tunnel.sh"
@@ -36,6 +41,8 @@ CLI_LINK_2="/usr/local/bin/odintunnel"
 TUNE_SYSCTL_FILE="/etc/sysctl.d/99-odin-tune.conf"
 LIMITS_FILE="/etc/security/limits.d/99-odin-limits.conf"
 SERVICE_FILE="/etc/systemd/system/odin-tunnel.service"
+LEGACY_UDP2RAW_SERVICE="/etc/systemd/system/odin-udp2raw.service"
+UDP2RAW_SERVICE_NAME="odin-udp2raw.service"
 UDP2RAW_SERVICE="/etc/systemd/system/odin-udp2raw.service"
 UDP2RAW_BIN="/usr/local/bin/udp2raw"
 UDP2RAW_URL="https://github.com/wangyu-/udp2raw/releases/download/20230206.0/udp2raw_binaries.tar.gz"
@@ -57,12 +64,18 @@ TUN_IR_IP="10.66.66.1"
 TUN_KH_IP="10.66.66.2"
 TUN_CIDR="30"
 
-# Policy routing constants (decimal marks for universal compatibility)
+# Dynamic per-tunnel policy routing & tagging (derived from TUN_NAME & TUN_SLOT)
+TUN_NAME="default"
+TUN_SLOT="1"
+TUN_ENABLED="1"
 MARK_KH_OUT="333856"
 MARK_IR_FWD="333857"
 TABLE_KH_OUT="200"
 TABLE_IR_FWD="201"
-IPT_COMMENT="odin-tun"
+PREF_KH_SPORT="102"
+PREF_KH_MARK="103"
+PREF_IR_MARK="501"
+IPT_COMMENT="odin-tun-default"
 TEST_COMMENT="odin-autotest"
 CANARY_COMMENT="odin-canary"
 
@@ -203,6 +216,421 @@ valid_ports_list() {
         valid_port "$p" || return 1
     done
     return 0
+}
+
+valid_tun_name() {
+    local n="$1"
+    [[ "$n" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,19}$ ]]
+}
+
+sanitize_tun_name() {
+    local raw="$1"
+    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | cut -c1-20)"
+    raw="${raw#-}"
+    raw="${raw#_}"
+    printf '%s' "$raw"
+}
+
+tunnel_conf_path() {
+    printf '%s/%s.conf' "$TUNNELS_DIR" "$1"
+}
+
+save_global_prefs() {
+    mkdir -p "$CONF_DIR"
+    cat > "$GLOBAL_CONF" <<EOF
+FALLBACK_PROXY="${FALLBACK_PROXY}"
+PROXY_MODE="${PROXY_MODE}"
+HIGH_TRAFFIC_TUNE="${HIGH_TRAFFIC_TUNE}"
+DISABLE_OFFLOAD="${DISABLE_OFFLOAD}"
+EOF
+    chmod 600 "$GLOBAL_CONF"
+}
+
+load_global_prefs() {
+    if [[ -f "$GLOBAL_CONF" ]]; then
+        # shellcheck disable=SC1090
+        source "$GLOBAL_CONF"
+    fi
+    FALLBACK_PROXY="${ODIN_PROXY:-${FALLBACK_PROXY:-$DEFAULT_FALLBACK_PROXY}}"
+    PROXY_MODE="${ODIN_PROXY_MODE:-${PROXY_MODE:-$DEFAULT_PROXY_MODE}}"
+    HIGH_TRAFFIC_TUNE="${HIGH_TRAFFIC_TUNE:-on}"
+    DISABLE_OFFLOAD="${DISABLE_OFFLOAD:-on}"
+}
+
+migrate_legacy_single_conf() {
+    mkdir -p "$TUNNELS_DIR"
+    if [[ -f "$LEGACY_CONF_FILE" && ! -f "${TUNNELS_DIR}/default.conf" ]]; then
+        local existing_count=0 f
+        for f in "${TUNNELS_DIR}"/*.conf; do
+            [[ -f "$f" ]] && existing_count=$((existing_count + 1))
+        done
+        if (( existing_count == 0 )); then
+            cp -p "$LEGACY_CONF_FILE" "${TUNNELS_DIR}/default.conf"
+            {
+                echo 'TUN_NAME="default"'
+                echo 'TUN_SLOT="1"'
+                echo 'TUN_ENABLED="1"'
+                echo 'TUN_IR_IP="10.66.66.1"'
+                echo 'TUN_KH_IP="10.66.66.2"'
+            } >> "${TUNNELS_DIR}/default.conf"
+            chmod 600 "${TUNNELS_DIR}/default.conf"
+            mv -f "$LEGACY_CONF_FILE" "${LEGACY_CONF_FILE}.v3-migrated" 2>/dev/null || true
+            log "Migrated legacy single tunnel config to ${TUNNELS_DIR}/default.conf (Slot 1)."
+        fi
+    fi
+}
+
+list_tunnel_names() {
+    migrate_legacy_single_conf
+    local f name
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        name="$(basename "$f" .conf)"
+        printf '%s\n' "$name"
+    done | sort
+}
+
+count_tunnels() {
+    local c=0 n
+    while IFS= read -r n; do
+        [[ -n "$n" ]] && c=$((c + 1))
+    done < <(list_tunnel_names)
+    printf '%d' "$c"
+}
+
+set_tunnel_derived_vars() {
+    TUN_NAME="${TUN_NAME:-default}"
+    TUN_SLOT="${TUN_SLOT:-1}"
+    TUN_ENABLED="${TUN_ENABLED:-1}"
+    CONF_FILE="$(tunnel_conf_path "$TUN_NAME")"
+
+    if (( TUN_SLOT == 1 )); then
+        WG_IF="wg-odin"
+        AWG_IF="awg-odin"
+        TABLE_KH_OUT="200"
+        TABLE_IR_FWD="201"
+        PREF_KH_SPORT="90"
+        PREF_KH_MARK="100"
+        PREF_IR_MARK="100"
+    else
+        WG_IF="wg-odin${TUN_SLOT}"
+        AWG_IF="awg-odin${TUN_SLOT}"
+        TABLE_KH_OUT="$((300 + TUN_SLOT))"
+        TABLE_IR_FWD="$((400 + TUN_SLOT))"
+        PREF_KH_SPORT="$((100 + TUN_SLOT * 2))"
+        PREF_KH_MARK="$((100 + TUN_SLOT * 2 + 1))"
+        PREF_IR_MARK="$((500 + TUN_SLOT))"
+    fi
+
+    WG_CONF="/etc/wireguard/${WG_IF}.conf"
+    AWG_CONF="${AWG_DIR}/${AWG_IF}.conf"
+    MARK_KH_OUT="$((333856 + (TUN_SLOT - 1) * 2))"
+    MARK_IR_FWD="$((333857 + (TUN_SLOT - 1) * 2))"
+    IPT_COMMENT="odin-tun-${TUN_NAME}"
+    UDP2RAW_SERVICE_NAME="odin-udp2raw-${TUN_NAME}.service"
+    UDP2RAW_SERVICE="/etc/systemd/system/${UDP2RAW_SERVICE_NAME}"
+
+    if [[ -z "${TUN_IR_IP:-}" || -z "${TUN_KH_IP:-}" ]]; then
+        if (( TUN_SLOT == 1 )); then
+            TUN_IR_IP="10.66.66.1"
+            TUN_KH_IP="10.66.66.2"
+        else
+            TUN_IR_IP="10.66.$((65 + TUN_SLOT)).1"
+            TUN_KH_IP="10.66.$((65 + TUN_SLOT)).2"
+        fi
+    fi
+}
+
+generate_unique_tun_subnet() {
+    local ir_ip="$1" slot="$2"
+    local last_oct oct_a base
+    last_oct="${ir_ip##*.}"
+    if [[ "$last_oct" =~ ^[0-9]+$ ]]; then
+        oct_a=$(( (10#$last_oct % 180) + 60 ))
+    else
+        oct_a=$(( 66 + slot ))
+    fi
+    base=$(( ((slot - 1) * 4) % 248 ))
+    TUN_IR_IP="10.66.${oct_a}.$((base + 1))"
+    TUN_KH_IP="10.66.${oct_a}.$((base + 2))"
+}
+
+allocate_free_slot() {
+    local exclude_name="${1:-}"
+    local -A used=()
+    local f n sl
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        sl="$(sed -n 's/^TUN_SLOT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        [[ -n "$sl" ]] && used["$sl"]=1
+    done
+    local cand
+    for cand in $(seq 1 60); do
+        if [[ -z "${used[$cand]:-}" ]]; then
+            printf '%d' "$cand"
+            return 0
+        fi
+    done
+    die "Maximum number of Odin tunnels (60) reached on this server."
+}
+
+suggest_next_tun_name() {
+    local prefix="${1:-tun}"
+    local idx=1 cand
+    while (( idx <= 99 )); do
+        cand="${prefix}${idx}"
+        if [[ ! -f "$(tunnel_conf_path "$cand")" ]]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+        idx=$((idx + 1))
+    done
+    printf '%s%s' "$prefix" "$(rand_hex 4)"
+}
+
+get_used_local_udp_ports() {
+    local exclude_name="${1:-}"
+    local f n role_f mode_f itp ktp tp
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        role_f="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        mode_f="$(sed -n 's/^MODE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        itp="$(sed -n 's/^IR_TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        ktp="$(sed -n 's/^KH_TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        tp="$(sed -n 's/^TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        if [[ "$role_f" == "iran" ]]; then
+            [[ -n "${itp:-$tp}" ]] && printf '%s\n' "${itp:-$tp}"
+        else
+            [[ -n "${ktp:-$tp}" ]] && printf '%s\n' "${ktp:-$tp}"
+        fi
+    done | sort -nu
+}
+
+get_used_local_raw_ports() {
+    local exclude_name="${1:-}"
+    local f n mode_f rp
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        mode_f="$(sed -n 's/^MODE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        if [[ "$mode_f" == "gue_udp2raw" ]]; then
+            rp="$(sed -n 's/^RAW_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+            [[ -n "$rp" ]] && printf '%s\n' "$rp"
+        fi
+    done | sort -nu
+}
+
+pick_free_udp_tun_port() {
+    local start_port="$1" exclude_name="${2:-}"
+    local used_list
+    used_list="$(get_used_local_udp_ports "$exclude_name")"
+    local p="$start_port"
+    while (( p <= 65000 )); do
+        if ! printf '%s\n' "$used_list" | grep -qx "$p" && ! port_is_listening_udp "$p"; then
+            printf '%d' "$p"
+            return 0
+        fi
+        p=$((p + 1))
+    done
+    printf '%d' "$start_port"
+}
+
+pick_free_raw_tcp_port() {
+    local start_port="$1" exclude_name="${2:-}"
+    local used_list
+    used_list="$(get_used_local_raw_ports "$exclude_name")"
+    local p="$start_port"
+    while (( p <= 65000 )); do
+        if ! printf '%s\n' "$used_list" | grep -qx "$p" && ! port_is_listening_tcp "$p"; then
+            printf '%d' "$p"
+            return 0
+        fi
+        p=$((p + 1))
+    done
+    printf '%d' "$start_port"
+}
+
+other_active_tunnel_uses_vip() {
+    local check_ip="$1" exclude_name="${2:-}"
+    local f n role_f ir_f en_f
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        role_f="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        ir_f="$(sed -n 's/^IR_IP="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        if [[ "$role_f" == "foreign" && "$ir_f" == "$check_ip" && "${en_f:-1}" == "1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+other_active_tunnel_uses_fou_port() {
+    local check_port="$1" exclude_name="${2:-}"
+    local f n role_f mode_f ktp tp en_f
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        role_f="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        mode_f="$(sed -n 's/^MODE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        ktp="$(sed -n 's/^KH_TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        tp="$(sed -n 's/^TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        if [[ "$role_f" == "foreign" && ( "$mode_f" == "gue" || "$mode_f" == "gue_udp2raw" ) && "${en_f:-1}" == "1" ]]; then
+            if [[ "$ktp" == "$check_port" || "$tp" == "$check_port" ]]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+any_other_tunnel_needs_policy_routing() {
+    local exclude_name="${1:-}"
+    local f n role_f mode_f en_f
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        role_f="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        mode_f="$(sed -n 's/^MODE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        if [[ "${en_f:-1}" != "1" ]]; then continue; fi
+        if [[ "$mode_f" == "wireguard" || "$mode_f" == "amneziawg" ]]; then
+            return 0
+        fi
+        if [[ "$role_f" == "foreign" && "$mode_f" == "gue_udp2raw" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_iran_inbound_port_conflicts() {
+    local check_ir="$1" check_ports="$2" exclude_name="${3:-}"
+    local f n role_f ir_f ports_f p
+    local -a new_plist=()
+    IFS=',' read -r -a new_plist <<< "$check_ports"
+    for f in "${TUNNELS_DIR}"/*.conf; do
+        [[ -f "$f" ]] || continue
+        n="$(basename "$f" .conf)"
+        [[ "$n" == "$exclude_name" ]] && continue
+        role_f="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        ir_f="$(sed -n 's/^IR_IP="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        ports_f="$(sed -n 's/^PORTS="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        if [[ "$role_f" == "iran" && "$ir_f" == "$check_ir" ]]; then
+            for p in "${new_plist[@]}"; do
+                if [[ ",${ports_f}," == *",${p},"* ]]; then
+                    warn "Port ${p} on ${check_ir} is already forwarded by tunnel '${n}'! Use distinct inbound ports per tunnel."
+                fi
+            done
+        fi
+    done
+}
+
+tunnel_runtime_state() {
+    local role_t="$1" mode_t="$2" wg_t="$3" awg_t="$4" u2r_t="$5" ir_t="$6"
+    case "$mode_t" in
+        amneziawg)
+            if ip link show dev "$awg_t" >/dev/null 2>&1; then
+                if awg show "$awg_t" latest-handshakes 2>/dev/null | awk '$2 > 0 {found=1} END{exit !found}'; then
+                    echo "UP (HS)"
+                else
+                    echo "UP (no HS)"
+                fi
+            else
+                echo "DOWN"
+            fi
+            ;;
+        wireguard)
+            if ip link show dev "$wg_t" >/dev/null 2>&1; then
+                if wg show "$wg_t" latest-handshakes 2>/dev/null | awk '$2 > 0 {found=1} END{exit !found}'; then
+                    echo "UP (HS)"
+                else
+                    echo "UP (no HS)"
+                fi
+            else
+                echo "DOWN"
+            fi
+            ;;
+        gue_udp2raw)
+            if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$u2r_t" 2>/dev/null; then
+                echo "UP"
+            else
+                echo "DOWN"
+            fi
+            ;;
+        gue)
+            if [[ "$role_t" == "foreign" ]]; then
+                if ip addr show dev lo 2>/dev/null | grep -qw "${ir_t}/32"; then echo "UP"; else echo "DOWN"; fi
+            else
+                if command -v ipvsadm >/dev/null 2>&1 && ipvsadm -Ln 2>/dev/null | grep -q "${ir_t}:"; then echo "UP"; else echo "DOWN"; fi
+            fi
+            ;;
+        *) echo "DOWN" ;;
+    esac
+}
+
+select_tunnel() {
+    local prompt_title="${1:-Select tunnel}"
+    local role_filter="${2:-}"
+    local -a names=()
+    local n
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        if [[ -n "$role_filter" ]]; then
+            local rf
+            rf="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$(tunnel_conf_path "$n")" | head -n 1 || true)"
+            [[ "$rf" == "$role_filter" ]] || continue
+        fi
+        names+=("$n")
+    done < <(list_tunnel_names)
+
+    if (( ${#names[@]} == 0 )); then
+        if [[ -n "$role_filter" ]]; then
+            err "No ${role_filter^^} tunnels configured on this server yet."
+        else
+            err "No tunnels configured on this server yet."
+        fi
+        return 1
+    fi
+
+    if (( ${#names[@]} == 1 )); then
+        load_tunnel "${names[0]}"
+        return 0
+    fi
+
+    printf '\n%s:\n' "$prompt_title"
+    local i=1 st
+    for n in "${names[@]}"; do
+        load_tunnel "$n" || continue
+        st="$(tunnel_runtime_state "$ROLE" "$MODE" "$WG_IF" "$AWG_IF" "$UDP2RAW_SERVICE_NAME" "$IR_IP")"
+        printf '  %2d) %-14s | %-7s | %-11s | %s -> %s | Ports: %s | [%s]\n' \
+            "$i" "$TUN_NAME" "${ROLE^^}" "$MODE" "$IR_IP" "$KH_IP" "$PORTS" "$st"
+        i=$((i + 1))
+    done
+    printf '   0) Cancel\n'
+
+    local ch
+    while true; do
+        read -r -p "Choose tunnel [0-${#names[@]}]: " ch
+        if [[ "$ch" == "0" || -z "$ch" ]]; then
+            return 1
+        fi
+        if [[ "$ch" =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#names[@]} )); then
+            load_tunnel "${names[$((ch - 1))]}"
+            return 0
+        fi
+        err "Invalid selection."
+    done
 }
 
 valid_port_pairs_list() {
@@ -683,7 +1111,7 @@ proxy_settings_menu() {
                     if [[ "$PROXY_MODE" == "always" ]]; then USE_PROXY_NOW="1"; fi
                     load_config 2>/dev/null || true
                     PROXY_MODE="$pm"
-                    if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                    save_global_prefs
                     log "Proxy mode updated to: ${PROXY_MODE}"
                 else
                     err "Invalid mode. Choose auto, always, or off."
@@ -697,7 +1125,7 @@ proxy_settings_menu() {
                     load_config 2>/dev/null || true
                     FALLBACK_PROXY="$np"
                     USE_PROXY_NOW="0"
-                    if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                    save_global_prefs
                     log "Fallback proxy updated: $(mask_proxy_url "$FALLBACK_PROXY")"
                 fi
                 pause_key
@@ -707,7 +1135,7 @@ proxy_settings_menu() {
                 FALLBACK_PROXY="$DEFAULT_FALLBACK_PROXY"
                 PROXY_MODE="$DEFAULT_PROXY_MODE"
                 USE_PROXY_NOW="0"
-                if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                save_global_prefs
                 log "Reset to default fallback proxy."
                 pause_key
                 ;;
@@ -716,7 +1144,7 @@ proxy_settings_menu() {
                 FALLBACK_PROXY=""
                 PROXY_MODE="off"
                 USE_PROXY_NOW="0"
-                if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                save_global_prefs
                 log "Fallback proxy cleared and disabled."
                 pause_key
                 ;;
@@ -1301,8 +1729,38 @@ ensure_amneziawg() {
 # Configuration Storage & Tokens (ODIN1 Setup Token + ODINT2/ODINT1 Test Token)
 # ==============================================================================
 
+reset_tunnel_vars() {
+    TUN_NAME="default"
+    TUN_SLOT="1"
+    TUN_ENABLED="1"
+    ROLE=""
+    MODE=""
+    IR_IP=""
+    KH_IP=""
+    PORTS="45454"
+    PROTO="both"
+    TUN_PORT="5555"
+    IR_TUN_PORT=""
+    KH_TUN_PORT=""
+    TUN_IR_IP=""
+    TUN_KH_IP=""
+    RAW_PORT="4433"
+    RAW_KEY=""
+    MSS="1200"
+    IFACE=""
+    IR_PRIV=""; IR_PUB=""; KH_PRIV=""; KH_PUB=""; PSK=""
+    AWG_JC=""; AWG_JMIN=""; AWG_JMAX=""; AWG_S1=""; AWG_S2=""
+    AWG_H1=""; AWG_H2=""; AWG_H3=""; AWG_H4=""
+}
+
 save_config() {
+    mkdir -p "$TUNNELS_DIR"
+    normalize_tun_ports
+    set_tunnel_derived_vars
     cat > "$CONF_FILE" <<EOF
+TUN_NAME="${TUN_NAME}"
+TUN_SLOT="${TUN_SLOT}"
+TUN_ENABLED="${TUN_ENABLED}"
 ROLE="${ROLE}"
 MODE="${MODE}"
 IR_IP="${IR_IP}"
@@ -1312,6 +1770,8 @@ PROTO="${PROTO}"
 TUN_PORT="${TUN_PORT}"
 IR_TUN_PORT="${IR_TUN_PORT}"
 KH_TUN_PORT="${KH_TUN_PORT}"
+TUN_IR_IP="${TUN_IR_IP}"
+TUN_KH_IP="${TUN_KH_IP}"
 RAW_PORT="${RAW_PORT}"
 RAW_KEY="${RAW_KEY}"
 MSS="${MSS}"
@@ -1336,24 +1796,44 @@ AWG_H3="${AWG_H3}"
 AWG_H4="${AWG_H4}"
 EOF
     chmod 600 "$CONF_FILE"
+    save_global_prefs
 }
 
-load_config() {
-    [[ -f "$CONF_FILE" ]] || return 1
+load_tunnel() {
+    local target="${1:-}"
+    migrate_legacy_single_conf
+    load_global_prefs
+    if [[ -z "$target" ]]; then
+        target="$(list_tunnel_names | head -n 1 || true)"
+    fi
+    [[ -n "$target" ]] || return 1
+    local cfile
+    cfile="$(tunnel_conf_path "$target")"
+    [[ -f "$cfile" ]] || return 1
+
+    reset_tunnel_vars
     # shellcheck disable=SC1090
-    source "$CONF_FILE"
+    source "$cfile"
+    TUN_NAME="${TUN_NAME:-$target}"
     FALLBACK_PROXY="${ODIN_PROXY:-${FALLBACK_PROXY:-$DEFAULT_FALLBACK_PROXY}}"
     PROXY_MODE="${ODIN_PROXY_MODE:-${PROXY_MODE:-$DEFAULT_PROXY_MODE}}"
     HIGH_TRAFFIC_TUNE="${HIGH_TRAFFIC_TUNE:-on}"
     DISABLE_OFFLOAD="${DISABLE_OFFLOAD:-on}"
     normalize_tun_ports
+    set_tunnel_derived_vars
     return 0
+}
+
+load_config() {
+    load_tunnel "${1:-}"
 }
 
 encode_setup_token() {
     normalize_tun_ports
+    set_tunnel_derived_vars
     local payload
     payload=$(cat <<EOF
+TUN_NAME=${TUN_NAME}
 MODE=${MODE}
 IR_IP=${IR_IP}
 KH_IP=${KH_IP}
@@ -1362,6 +1842,8 @@ PROTO=${PROTO}
 TUN_PORT=${KH_TUN_PORT}
 IR_TUN_PORT=${IR_TUN_PORT}
 KH_TUN_PORT=${KH_TUN_PORT}
+TUN_IR_IP=${TUN_IR_IP}
+TUN_KH_IP=${TUN_KH_IP}
 RAW_PORT=${RAW_PORT}
 RAW_KEY=${RAW_KEY}
 MSS=${MSS}
@@ -1398,14 +1880,18 @@ decode_setup_token() {
     local decoded
     decoded="$(printf '%s' "$b64" | base64 -d 2>/dev/null)" || return 1
 
+    TOKEN_TUN_NAME=""
     IR_TUN_PORT=""
     KH_TUN_PORT=""
+    TUN_IR_IP=""
+    TUN_KH_IP=""
     local line k v
     while IFS= read -r line; do
         [[ -n "$line" && "$line" == *=* ]] || continue
         k="${line%%=*}"
         v="${line#*=}"
         case "$k" in
+            TUN_NAME)    TOKEN_TUN_NAME="$v" ;;
             MODE)        MODE="$v" ;;
             IR_IP)       IR_IP="$v" ;;
             KH_IP)       KH_IP="$v" ;;
@@ -1414,23 +1900,25 @@ decode_setup_token() {
             TUN_PORT)    TUN_PORT="$v" ;;
             IR_TUN_PORT) IR_TUN_PORT="$v" ;;
             KH_TUN_PORT) KH_TUN_PORT="$v" ;;
+            TUN_IR_IP)   TUN_IR_IP="$v" ;;
+            TUN_KH_IP)   TUN_KH_IP="$v" ;;
             RAW_PORT)    RAW_PORT="$v" ;;
-            RAW_KEY)  RAW_KEY="$v" ;;
-            MSS)      MSS="$v" ;;
-            IR_PUB)   IR_PUB="$v" ;;
-            KH_PRIV)  KH_PRIV="$v" ;;
-            KH_PUB)   KH_PUB="$v" ;;
-            PSK)      PSK="$v" ;;
-            AWG_JC)   AWG_JC="$v" ;;
-            AWG_JMIN) AWG_JMIN="$v" ;;
-            AWG_JMAX) AWG_JMAX="$v" ;;
-            AWG_S1)   AWG_S1="$v" ;;
-            AWG_S2)   AWG_S2="$v" ;;
-            AWG_H1)   AWG_H1="$v" ;;
-            AWG_H2)   AWG_H2="$v" ;;
-            AWG_H3)   AWG_H3="$v" ;;
-            AWG_H4)   AWG_H4="$v" ;;
-            *)        ;;
+            RAW_KEY)     RAW_KEY="$v" ;;
+            MSS)         MSS="$v" ;;
+            IR_PUB)      IR_PUB="$v" ;;
+            KH_PRIV)     KH_PRIV="$v" ;;
+            KH_PUB)      KH_PUB="$v" ;;
+            PSK)         PSK="$v" ;;
+            AWG_JC)      AWG_JC="$v" ;;
+            AWG_JMIN)    AWG_JMIN="$v" ;;
+            AWG_JMAX)    AWG_JMAX="$v" ;;
+            AWG_S1)      AWG_S1="$v" ;;
+            AWG_S2)      AWG_S2="$v" ;;
+            AWG_H1)      AWG_H1="$v" ;;
+            AWG_H2)      AWG_H2="$v" ;;
+            AWG_H3)      AWG_H3="$v" ;;
+            AWG_H4)      AWG_H4="$v" ;;
+            *)           ;;
         esac
     done <<< "$decoded"
 
@@ -1441,6 +1929,10 @@ decode_setup_token() {
     normalize_tun_ports
     valid_port "$IR_TUN_PORT" || return 1
     valid_port "$KH_TUN_PORT" || return 1
+    if [[ -z "$TUN_IR_IP" || -z "$TUN_KH_IP" ]]; then
+        TUN_IR_IP="10.66.66.1"
+        TUN_KH_IP="10.66.66.2"
+    fi
     return 0
 }
 
@@ -1616,6 +2108,18 @@ ensure_local_rule_at_1000() {
     log "Verified policy routing: rule 0 removed and local lookup moved to priority 1000."
 }
 
+restore_local_rule_to_0_if_unused() {
+    local exclude_name="${1:-}"
+    if any_other_tunnel_needs_policy_routing "$exclude_name"; then
+        return 0
+    fi
+    if ! ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+        ip -4 rule add pref 0 lookup local
+    fi
+    ip -4 rule del pref 1000 lookup local 2>/dev/null || true
+    ip -4 route flush cache 2>/dev/null || true
+}
+
 restore_local_rule_to_0() {
     if ! ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
         ip -4 rule add pref 0 lookup local
@@ -1623,6 +2127,14 @@ restore_local_rule_to_0() {
     ip -4 rule del pref 90 2>/dev/null || true
     ip -4 rule del pref 100 2>/dev/null || true
     ip -4 rule del pref 1000 lookup local 2>/dev/null || true
+    ip -4 route flush table 200 2>/dev/null || true
+    ip -4 route flush table 201 2>/dev/null || true
+}
+
+cleanup_tunnel_policy_rules() {
+    ip -4 rule del pref "$PREF_KH_SPORT" 2>/dev/null || true
+    ip -4 rule del pref "$PREF_KH_MARK" 2>/dev/null || true
+    ip -4 rule del pref "$PREF_IR_MARK" 2>/dev/null || true
     ip -4 route flush table "$TABLE_KH_OUT" 2>/dev/null || true
     ip -4 route flush table "$TABLE_IR_FWD" 2>/dev/null || true
 }
@@ -1641,13 +2153,13 @@ setup_foreign_bypass_route() {
         ip -4 route replace "${IR_IP}/32" dev "$IFACE" src "$KH_IP" table "$TABLE_KH_OUT"
     fi
 
-    ip -4 rule del pref 90 2>/dev/null || true
-    ip -4 rule del pref 100 2>/dev/null || true
+    ip -4 rule del pref "$PREF_KH_SPORT" 2>/dev/null || true
+    ip -4 rule del pref "$PREF_KH_MARK" 2>/dev/null || true
 
     if [[ -n "$proto_hint" && -n "$sport_hint" ]]; then
-        ip -4 rule add pref 90 to "${IR_IP}/32" ipproto "$proto_hint" sport "$sport_hint" lookup "$TABLE_KH_OUT" 2>/dev/null || true
+        ip -4 rule add pref "$PREF_KH_SPORT" to "${IR_IP}/32" ipproto "$proto_hint" sport "$sport_hint" lookup "$TABLE_KH_OUT" 2>/dev/null || true
     fi
-    ip -4 rule add pref 100 fwmark "$MARK_KH_OUT" lookup "$TABLE_KH_OUT"
+    ip -4 rule add pref "$PREF_KH_MARK" fwmark "$MARK_KH_OUT" lookup "$TABLE_KH_OUT"
 
     ensure_local_rule_at_1000
 }
@@ -1657,8 +2169,8 @@ setup_iran_policy_route() {
     ip -4 route flush table "$TABLE_IR_FWD" 2>/dev/null || true
     ip -4 route replace default dev "$tun_dev" table "$TABLE_IR_FWD"
 
-    ip -4 rule del pref 100 2>/dev/null || true
-    ip -4 rule add pref 100 fwmark "$MARK_IR_FWD" lookup "$TABLE_IR_FWD"
+    ip -4 rule del pref "$PREF_IR_MARK" 2>/dev/null || true
+    ip -4 rule add pref "$PREF_IR_MARK" fwmark "$MARK_IR_FWD" lookup "$TABLE_IR_FWD"
 
     ensure_local_rule_at_1000
 }
@@ -1692,15 +2204,19 @@ cleanup_legacy_installations() {
 }
 
 # ==============================================================================
-# Teardown Functions
+# Teardown Functions (Per-Tunnel Safe Isolation)
 # ==============================================================================
 
 stop_udp2raw_service() {
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        systemctl stop odin-udp2raw.service >/dev/null 2>&1 || true
-        systemctl disable odin-udp2raw.service >/dev/null 2>&1 || true
+        systemctl stop "$UDP2RAW_SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl disable "$UDP2RAW_SERVICE_NAME" >/dev/null 2>&1 || true
+        if [[ "$TUN_NAME" == "default" && -f "$LEGACY_UDP2RAW_SERVICE" ]]; then
+            systemctl stop odin-udp2raw.service >/dev/null 2>&1 || true
+            systemctl disable odin-udp2raw.service >/dev/null 2>&1 || true
+            rm -f "$LEGACY_UDP2RAW_SERVICE"
+        fi
     fi
-    pkill -f "^${UDP2RAW_BIN} " 2>/dev/null || true
     rm -f "$UDP2RAW_SERVICE"
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
@@ -1708,14 +2224,14 @@ stop_udp2raw_service() {
 }
 
 stop_wg_interfaces() {
-    if ip link show dev "$WG_IF" >/dev/null 2>&1; then
+    if [[ -n "$WG_IF" ]] && ip link show dev "$WG_IF" >/dev/null 2>&1; then
         if command -v wg-quick >/dev/null 2>&1 && [[ -f "$WG_CONF" ]]; then
             wg-quick down "$WG_CONF" >/dev/null 2>&1 || ip link del dev "$WG_IF" 2>/dev/null || true
         else
             ip link del dev "$WG_IF" 2>/dev/null || true
         fi
     fi
-    if ip link show dev "$AWG_IF" >/dev/null 2>&1; then
+    if [[ -n "$AWG_IF" ]] && ip link show dev "$AWG_IF" >/dev/null 2>&1; then
         if command -v awg-quick >/dev/null 2>&1 && [[ -f "$AWG_CONF" ]]; then
             awg-quick down "$AWG_CONF" >/dev/null 2>&1 || ip link del dev "$AWG_IF" 2>/dev/null || true
         else
@@ -1725,13 +2241,17 @@ stop_wg_interfaces() {
 }
 
 teardown_runtime() {
-    log "Stopping active Odin Tunnel runtime rules..."
-    clean_ipt_comment
+    set_tunnel_derived_vars
+    log "Stopping Odin Tunnel [${TUN_NAME}] (slot ${TUN_SLOT})..."
+    clean_ipt_by_tag "$IPT_COMMENT"
+    if [[ "$TUN_NAME" == "default" ]]; then
+        clean_ipt_by_tag "odin-tun"
+    fi
     stop_udp2raw_service
     stop_wg_interfaces
-    restore_local_rule_to_0
+    cleanup_tunnel_policy_rules
 
-    if command -v ipvsadm >/dev/null 2>&1 && [[ -n "$IR_IP" && -n "$PORTS" ]]; then
+    if command -v ipvsadm >/dev/null 2>&1 && [[ "$ROLE" == "iran" && -n "$IR_IP" && -n "$PORTS" ]]; then
         local -a plist=()
         IFS=',' read -r -a plist <<< "$PORTS"
         local port p flag
@@ -1746,16 +2266,56 @@ teardown_runtime() {
 
     if [[ "$ROLE" == "foreign" ]]; then
         normalize_tun_ports
-        if [[ -n "$IR_IP" ]] && ip addr show dev lo 2>/dev/null | grep -qw "${IR_IP}/32"; then
-            ip addr del "${IR_IP}/32" dev lo 2>/dev/null || true
+        if [[ -n "$IR_IP" ]] && ! other_active_tunnel_uses_vip "$IR_IP" "$TUN_NAME"; then
+            if ip addr show dev lo 2>/dev/null | grep -qw "${IR_IP}/32"; then
+                ip addr del "${IR_IP}/32" dev lo 2>/dev/null || true
+            fi
         fi
         local fp
         for fp in "$TUN_PORT" "$KH_TUN_PORT"; do
-            if [[ -n "$fp" ]] && ip fou show 2>/dev/null | grep -qE "port ${fp}([[:space:]]|$)"; then
-                ip fou del port "$fp" 2>/dev/null || true
+            if [[ -n "$fp" ]] && ! other_active_tunnel_uses_fou_port "$fp" "$TUN_NAME"; then
+                if ip fou show 2>/dev/null | grep -qE "port ${fp}([[:space:]]|$)"; then
+                    ip fou del port "$fp" 2>/dev/null || true
+                fi
             fi
         done
     fi
+
+    restore_local_rule_to_0_if_unused "$TUN_NAME"
+}
+
+apply_all_tunnels() {
+    local count=0 n
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        if load_tunnel "$n"; then
+            if [[ "${TUN_ENABLED:-1}" != "1" ]]; then
+                log "Skipping disabled tunnel [${n}]."
+                continue
+            fi
+            if [[ "$ROLE" == "iran" ]]; then
+                apply_iran
+            elif [[ "$ROLE" == "foreign" ]]; then
+                apply_foreign
+            fi
+            count=$((count + 1))
+        fi
+    done < <(list_tunnel_names)
+    if (( count == 0 )); then
+        warn "No enabled tunnels found to apply."
+    fi
+}
+
+teardown_all_tunnels() {
+    local n
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        if load_tunnel "$n"; then
+            teardown_runtime
+        fi
+    done < <(list_tunnel_names)
+    clean_ipt_by_tag "odin-tun"
+    restore_local_rule_to_0
 }
 
 # ==============================================================================
@@ -1766,7 +2326,7 @@ write_udp2raw_service() {
     local exec_cmd="$1"
     cat > "$UDP2RAW_SERVICE" <<EOF
 [Unit]
-Description=Odin Tunnel udp2raw FakeTCP Wrapper
+Description=Odin Tunnel [${TUN_NAME}] udp2raw FakeTCP Wrapper
 After=network-online.target
 Wants=network-online.target
 
@@ -1781,10 +2341,10 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now odin-udp2raw.service
+    systemctl enable --now "$UDP2RAW_SERVICE_NAME"
     sleep 1
-    if ! systemctl is-active --quiet odin-udp2raw.service; then
-        err "odin-udp2raw.service failed to start. Check: journalctl -u odin-udp2raw.service -n 20"
+    if ! systemctl is-active --quiet "$UDP2RAW_SERVICE_NAME"; then
+        err "${UDP2RAW_SERVICE_NAME} failed to start. Check: journalctl -u ${UDP2RAW_SERVICE_NAME} -n 20"
         return 1
     fi
     return 0
@@ -1850,6 +2410,7 @@ bring_up_awg() {
 apply_iran() {
     install_pkgs iptables ip ss
     normalize_tun_ports
+    set_tunnel_derived_vars
     if [[ -z "$IFACE" ]]; then
         IFACE="$(detect_iface)"
     fi
@@ -1973,12 +2534,13 @@ apply_iran() {
     esac
 
     apply_high_traffic_tuning "iran"
-    log "Odin Tunnel (Iran Director) applied: $(mode_label "$MODE") | ${IR_IP} -> ${KH_IP} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO})"
+    log "Odin Tunnel [${TUN_NAME}] (Iran Director) applied: $(mode_label "$MODE") | ${IR_IP} -> ${KH_IP} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Sub: ${TUN_IR_IP}<->${TUN_KH_IP} | Ports: ${PORTS} (${PROTO})"
 }
 
 apply_foreign() {
     install_pkgs iptables ip ss
     normalize_tun_ports
+    set_tunnel_derived_vars
     if [[ -z "$IFACE" ]]; then
         IFACE="$(detect_iface)"
     fi
@@ -2092,11 +2654,13 @@ apply_foreign() {
         ip addr add "${IR_IP}/32" dev lo
     fi
 
-    iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --tcp-flags SYN,RST SYN \
-        -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+    for port in "${plist[@]}"; do
+        iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$port" --tcp-flags SYN,RST SYN \
+            -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+    done
 
     apply_high_traffic_tuning "foreign"
-    log "Odin Tunnel (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
+    log "Odin Tunnel [${TUN_NAME}] (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Sub: ${TUN_IR_IP}<->${TUN_KH_IP} | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
     check_foreign_listeners
 }
 
@@ -2275,7 +2839,7 @@ EOF
     fi
     local tdev
     for tdev in "$AWG_IF" "$WG_IF" "tunl0"; do
-        if ip link show dev "$tdev" >/dev/null 2>&1; then
+        if [[ -n "$tdev" ]] && ip link show dev "$tdev" >/dev/null 2>&1; then
             ip link set dev "$tdev" txqueuelen 5000 2>/dev/null || true
         fi
     done
@@ -2320,18 +2884,17 @@ performance_tuning_menu() {
         case "$choice" in
             1)
                 HIGH_TRAFFIC_TUNE="on"
-                if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                save_global_prefs
                 apply_high_traffic_tuning "${ROLE:-generic}"
                 pause_key
                 ;;
             2)
-                if ! load_config 2>/dev/null; then
-                    err "No saved configuration found. Run Option 1 or 2 first."
+                if ! select_tunnel "Select tunnel to change TCP MSS"; then
                     pause_key
                     continue
                 fi
                 local new_mss
-                read -r -p "Enter new TCP MSS (536-1460) [1200]: " new_mss
+                read -r -p "Enter new TCP MSS for [${TUN_NAME}] (536-1460) [${MSS:-1200}]: " new_mss
                 new_mss="${new_mss:-1200}"
                 if [[ "$new_mss" =~ ^[0-9]+$ ]] && (( new_mss >= 536 && new_mss <= 1460 )); then
                     MSS="$new_mss"
@@ -2358,7 +2921,7 @@ performance_tuning_menu() {
                         ethtool -K "$dev" tx off gso off tso off >/dev/null 2>&1 || true
                     fi
                 fi
-                if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                save_global_prefs
                 log "Foreign NIC offload disable set to: ${DISABLE_OFFLOAD}"
                 pause_key
                 ;;
@@ -2484,19 +3047,56 @@ prompt_ports_and_proto() {
     done
 }
 
+prompt_tunnel_name() {
+    local default_name="$1" var_name="$2" input clean
+    while true; do
+        read -r -p "Tunnel Name (letters/numbers/-/_) [${default_name}]: " input
+        input="${input:-$default_name}"
+        clean="$(sanitize_tun_name "$input")"
+        if valid_tun_name "$clean"; then
+            printf -v "$var_name" '%s' "$clean"
+            return 0
+        fi
+        err "Invalid tunnel name. Use 1-20 chars: a-z, 0-9, '-', '_' (e.g. odin4-sky1)."
+    done
+}
+
 wizard_iran() {
-    printf '\n%s=== ODIN TUNNEL -- IRAN SERVER (DIRECTOR / RELAY) SETUP ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-    load_config 2>/dev/null || true
+    printf '\n%s=== ODIN TUNNEL -- ADD / RECONFIGURE IRAN TUNNEL ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    migrate_legacy_single_conf
+    load_global_prefs
+
+    local def_name tname is_existing=0
+    def_name="$(suggest_next_tun_name "ir")"
+    local existing_list
+    existing_list="$(list_tunnel_names | paste -sd, - || true)"
+    if [[ -n "$existing_list" ]]; then
+        printf '%sExisting tunnels on this server:%s %s\n' "$C_DIM" "$C_RESET" "$existing_list"
+        printf '%sTip:%s Enter a NEW name to add another tunnel, or an existing name to reconfigure it.\n' "$C_DIM" "$C_RESET"
+    fi
+    prompt_tunnel_name "$def_name" tname
+
+    if [[ -f "$(tunnel_conf_path "$tname")" ]]; then
+        is_existing=1
+        load_tunnel "$tname" || true
+        log "Reconfiguring existing tunnel [${tname}] (slot ${TUN_SLOT})..."
+    else
+        reset_tunnel_vars
+        TUN_NAME="$tname"
+        TUN_SLOT="$(allocate_free_slot "$tname")"
+        set_tunnel_derived_vars
+        log "Creating NEW tunnel [${TUN_NAME}] (assigned slot ${TUN_SLOT})..."
+    fi
 
     local old_ir="${IR_IP:-}" old_kh="${KH_IP:-}"
     local old_ports="${PORTS:-45454}" old_proto="${PROTO:-both}"
-    local old_raw_port="${RAW_PORT:-4433}"
+    local old_raw_port="${RAW_PORT:-}"
 
     prompt_mode
 
     local auto_ir
     auto_ir="$(detect_public_ip)"
-    prompt_ipv4 "Iran Server Public IPv4 (VIP for clients)" "${auto_ir:-$old_ir}" IR_IP
+    prompt_ipv4 "Iran Server Public IPv4 (VIP for clients)" "${old_ir:-$auto_ir}" IR_IP
     prompt_ipv4 "Foreign Server Public IPv4 (Exit server)" "${old_kh}" KH_IP
     if [[ "$IR_IP" == "$KH_IP" ]]; then
         err "Iran IP and Foreign IP cannot be identical."
@@ -2507,12 +3107,22 @@ wizard_iran() {
     PORTS="$old_ports"
     PROTO="$old_proto"
     prompt_ports_and_proto
+    check_iran_inbound_port_conflicts "$IR_IP" "$PORTS" "$TUN_NAME"
 
     local def_ir_tp def_kh_tp input
     if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" ]]; then
-        def_ir_tp="$(default_ir_tun_port_for_mode "$MODE")"
-        def_kh_tp="$(default_kh_tun_port_for_mode "$MODE")"
-        printf '%sTip:%s Asymmetric tunnel ports (Iran != Foreign) avoid stateful sport==dport UDP drops.\n' "$C_DIM" "$C_RESET"
+        if (( is_existing == 1 )) && valid_port "${IR_TUN_PORT:-}"; then
+            def_ir_tp="$IR_TUN_PORT"
+        else
+            def_ir_tp="$(pick_free_udp_tun_port "$(default_ir_tun_port_for_mode "$MODE")" "$TUN_NAME")"
+        fi
+        if (( is_existing == 1 )) && valid_port "${KH_TUN_PORT:-}"; then
+            def_kh_tp="$KH_TUN_PORT"
+        else
+            def_kh_tp="$(( $(default_kh_tun_port_for_mode "$MODE") + TUN_SLOT - 1 ))"
+        fi
+        printf '%sTip:%s Asymmetric ports (Iran != Foreign) avoid stateful UDP drops.\n' "$C_DIM" "$C_RESET"
+        printf '%sTip:%s If multiple Iran servers share ONE Foreign server, use a unique Foreign port per Iran (e.g. 31821, 31822...).\n' "$C_DIM" "$C_RESET"
         while true; do
             read -r -p "Iran Tunnel Listen UDP port [${def_ir_tp}]: " input
             input="${input:-$def_ir_tp}"
@@ -2533,7 +3143,11 @@ wizard_iran() {
             err "Invalid port."
         done
     else
-        def_kh_tp="$(default_tun_port_for_mode "$MODE")"
+        if (( is_existing == 1 )) && valid_port "${TUN_PORT:-}"; then
+            def_kh_tp="$TUN_PORT"
+        else
+            def_kh_tp="$(pick_free_udp_tun_port "$(default_tun_port_for_mode "$MODE")" "$TUN_NAME")"
+        fi
         while true; do
             read -r -p "Tunnel UDP port [${def_kh_tp}]: " input
             input="${input:-$def_kh_tp}"
@@ -2548,9 +3162,15 @@ wizard_iran() {
     fi
 
     if [[ "$MODE" == "gue_udp2raw" ]]; then
+        local def_rp
+        if (( is_existing == 1 )) && valid_port "${old_raw_port:-}"; then
+            def_rp="$old_raw_port"
+        else
+            def_rp="$(pick_free_raw_tcp_port 4433 "$TUN_NAME")"
+        fi
         while true; do
-            read -r -p "udp2raw External FakeTCP Port [${old_raw_port}]: " input
-            input="${input:-$old_raw_port}"
+            read -r -p "udp2raw External FakeTCP Port [${def_rp}]: " input
+            input="${input:-$def_rp}"
             if valid_port "$input"; then
                 RAW_PORT="$input"
                 break
@@ -2578,6 +3198,10 @@ wizard_iran() {
         err "MSS must be between 536 and 1460."
     done
 
+    if (( is_existing == 0 )) || [[ -z "${TUN_IR_IP:-}" || -z "${TUN_KH_IP:-}" ]]; then
+        generate_unique_tun_subnet "$IR_IP" "$TUN_SLOT"
+    fi
+
     IR_PRIV=""; IR_PUB=""; KH_PRIV=""; KH_PUB=""; PSK=""
     AWG_JC=""; AWG_JMIN=""; AWG_JMAX=""; AWG_S1=""; AWG_S2=""
     AWG_H1=""; AWG_H2=""; AWG_H3=""; AWG_H4=""
@@ -2599,6 +3223,7 @@ wizard_iran() {
 
     cleanup_legacy_installations
     ROLE="iran"
+    TUN_ENABLED="1"
     IFACE="$(detect_iface)"
     save_config
     apply_iran
@@ -2607,8 +3232,8 @@ wizard_iran() {
     local token
     token="$(encode_setup_token)"
     printf '\n%s================================================================%s\n' "$C_GREEN" "$C_RESET"
-    printf '%sODIN TUNNEL -- IRAN SERVER READY!%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
-    printf 'Run Odin Tunnel on your FOREIGN server, choose Option 2,\n'
+    printf '%sODIN TUNNEL [%s] -- IRAN SERVER READY!%s\n' "$C_BOLD$C_GREEN" "$TUN_NAME" "$C_RESET"
+    printf 'On your FOREIGN server (%s), run: sudo odin-tunnel -> Option 2\n' "$KH_IP"
     printf 'and paste this Setup Token:\n\n'
     printf '%s%s%s\n\n' "$C_BOLD$C_YELLOW" "$token" "$C_RESET"
     printf '%s================================================================%s\n' "$C_GREEN" "$C_RESET"
@@ -2616,13 +3241,16 @@ wizard_iran() {
 }
 
 wizard_foreign() {
-    printf '\n%s=== ODIN TUNNEL -- FOREIGN SERVER (EXIT / REAL SERVER) SETUP ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-    load_config 2>/dev/null || true
+    printf '\n%s=== ODIN TUNNEL -- ADD / RECONFIGURE FOREIGN TUNNEL ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    migrate_legacy_single_conf
+    load_global_prefs
+    reset_tunnel_vars
 
     local use_token token
     read -r -p "Do you have a Setup Token from the Iran server? [Y/n]: " use_token
     use_token="${use_token:-Y}"
 
+    local suggested_name=""
     if [[ "${use_token,,}" == "y" || "${use_token,,}" == "yes" ]]; then
         while true; do
             read -r -p "Paste Setup Token (starts with ODIN1: or DSR1:, '0' to cancel): " token
@@ -2635,8 +3263,10 @@ wizard_foreign() {
                 printf '  Iran IP:   %s\n' "$IR_IP"
                 printf '  Foreign:   %s\n' "$KH_IP"
                 printf '  Ports:     %s (%s)\n' "$PORTS" "$PROTO"
-                printf '  Tun Ports: Iran=%s <-> Foreign=%s | MSS: %s\n' "$IR_TUN_PORT" "$KH_TUN_PORT" "$MSS"
+                printf '  Tun Ports: Iran=%s <-> Foreign=%s | Sub: %s<->%s | MSS: %s\n' \
+                    "$IR_TUN_PORT" "$KH_TUN_PORT" "$TUN_IR_IP" "$TUN_KH_IP" "$MSS"
                 if [[ "$MODE" == "gue_udp2raw" ]]; then printf '  FakeTCP:   %s\n' "$RAW_PORT"; fi
+                suggested_name="$(sanitize_tun_name "${TOKEN_TUN_NAME:-}")"
                 break
             else
                 err "Invalid Setup Token. Make sure you copied the full ODIN1:... string."
@@ -2646,21 +3276,21 @@ wizard_foreign() {
         prompt_mode
         local auto_kh
         auto_kh="$(detect_public_ip)"
-        prompt_ipv4 "Iran Server Public IPv4 (VIP)" "${IR_IP}" IR_IP
-        prompt_ipv4 "Foreign Server Public IPv4 (this server)" "${auto_kh:-$KH_IP}" KH_IP
+        prompt_ipv4 "Iran Server Public IPv4 (VIP)" "" IR_IP
+        prompt_ipv4 "Foreign Server Public IPv4 (this server)" "${auto_kh}" KH_IP
         prompt_ports_and_proto
 
         local def_ir_tp def_kh_tp input
         if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" ]]; then
             def_ir_tp="$(default_ir_tun_port_for_mode "$MODE")"
-            def_kh_tp="$(default_kh_tun_port_for_mode "$MODE")"
+            def_kh_tp="$(pick_free_udp_tun_port "$(default_kh_tun_port_for_mode "$MODE")")"
             read -r -p "Iran Tunnel Listen UDP port [${def_ir_tp}]: " input
             IR_TUN_PORT="${input:-$def_ir_tp}"
             read -r -p "Foreign Tunnel Listen UDP port [${def_kh_tp}]: " input
             KH_TUN_PORT="${input:-$def_kh_tp}"
             TUN_PORT="$KH_TUN_PORT"
         else
-            def_kh_tp="$(default_tun_port_for_mode "$MODE")"
+            def_kh_tp="$(pick_free_udp_tun_port "$(default_tun_port_for_mode "$MODE")")"
             read -r -p "Tunnel UDP port [${def_kh_tp}]: " input
             TUN_PORT="${input:-$def_kh_tp}"
             IR_TUN_PORT="$TUN_PORT"
@@ -2668,8 +3298,10 @@ wizard_foreign() {
         fi
 
         if [[ "$MODE" == "gue_udp2raw" ]]; then
-            read -r -p "udp2raw External FakeTCP Port [${RAW_PORT:-4433}]: " input
-            RAW_PORT="${input:-${RAW_PORT:-4433}}"
+            local def_rp
+            def_rp="$(pick_free_raw_tcp_port 4433)"
+            read -r -p "udp2raw External FakeTCP Port [${def_rp}]: " input
+            RAW_PORT="${input:-$def_rp}"
             read -r -p "udp2raw Encryption Key (must match Iran): " RAW_KEY
             [[ -n "$RAW_KEY" ]] || { err "Key cannot be empty."; pause_key; return; }
         fi
@@ -2697,6 +3329,45 @@ wizard_foreign() {
         fi
     fi
 
+    if [[ -z "$suggested_name" ]]; then
+        suggested_name="$(suggest_next_tun_name "kh")"
+    fi
+    local existing_list
+    existing_list="$(list_tunnel_names | paste -sd, - || true)"
+    if [[ -n "$existing_list" ]]; then
+        printf '%sExisting tunnels on this server:%s %s\n' "$C_DIM" "$C_RESET" "$existing_list"
+    fi
+    prompt_tunnel_name "$suggested_name" TUN_NAME
+
+    if [[ -f "$(tunnel_conf_path "$TUN_NAME")" ]]; then
+        TUN_SLOT="$(sed -n 's/^TUN_SLOT="\?\([0-9]*\)"\?/\1/p' "$(tunnel_conf_path "$TUN_NAME")" | head -n 1 || echo 1)"
+        log "Updating existing Foreign tunnel [${TUN_NAME}] (keeping slot ${TUN_SLOT})..."
+    else
+        TUN_SLOT="$(allocate_free_slot "$TUN_NAME")"
+        log "Creating NEW Foreign tunnel [${TUN_NAME}] (assigned slot ${TUN_SLOT})..."
+    fi
+    set_tunnel_derived_vars
+
+    # Check local port conflicts with OTHER active tunnels on Foreign
+    local used_udp
+    used_udp="$(get_used_local_udp_ports "$TUN_NAME")"
+    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" ]]; then
+        if printf '%s\n' "$used_udp" | grep -qx "$KH_TUN_PORT"; then
+            err "Foreign UDP ListenPort ${KH_TUN_PORT} is ALREADY used by another tunnel on this server!"
+            err "Re-run Iran Option 1 for this tunnel with a unique Foreign UDP port (e.g. $(pick_free_udp_tun_port "$((KH_TUN_PORT + 1))" "$TUN_NAME"))."
+            pause_key
+            return
+        fi
+    elif [[ "$MODE" == "gue_udp2raw" ]]; then
+        local used_raw
+        used_raw="$(get_used_local_raw_ports "$TUN_NAME")"
+        if printf '%s\n' "$used_raw" | grep -qx "$RAW_PORT"; then
+            err "udp2raw FakeTCP port ${RAW_PORT} is ALREADY used by another tunnel on this server!"
+            pause_key
+            return
+        fi
+    fi
+
     if [[ "$MODE" == "gue_udp2raw" ]]; then
         ensure_udp2raw || { pause_key; return; }
     elif [[ "$MODE" == "wireguard" ]]; then
@@ -2707,29 +3378,32 @@ wizard_foreign() {
 
     cleanup_legacy_installations
     ROLE="foreign"
+    TUN_ENABLED="1"
     IFACE="$(detect_iface)"
     save_config
     apply_foreign
     install_persistence
 
     printf '\n%s================================================================%s\n' "$C_GREEN" "$C_RESET"
-    printf '%sODIN TUNNEL -- FOREIGN SERVER READY!%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
+    printf '%sODIN TUNNEL [%s] -- FOREIGN SERVER READY!%s\n' "$C_BOLD$C_GREEN" "$TUN_NAME" "$C_RESET"
     printf '  1) In 3x-ui / Xray on this server, set Inbound Listen to empty or 0.0.0.0\n'
     printf '     on port(s): %s\n' "$PORTS"
     printf '  2) In your client config, set Server Address to: %s\n' "$IR_IP"
-    printf '  3) Use Menu Option 5 (Testing & Diagnostics) to verify health & DSR!\n'
+    printf '  3) Use Menu Option 4 (Testing & Diagnostics) to verify health & DSR!\n'
     printf '%s================================================================%s\n' "$C_GREEN" "$C_RESET"
     pause_key
 }
 
 change_ports_wizard() {
-    if ! load_config 2>/dev/null; then
-        err "No existing configuration found. Run Iran or Foreign setup first."
+    if ! select_tunnel "Select tunnel to change inbound ports"; then
         pause_key
         return
     fi
-    printf '\nCurrent role: %s | Mode: %s | Ports: %s (%s)\n' "$ROLE" "$MODE" "$PORTS" "$PROTO"
+    printf '\nTunnel: [%s] | Role: %s | Mode: %s | Ports: %s (%s)\n' "$TUN_NAME" "$ROLE" "$MODE" "$PORTS" "$PROTO"
     prompt_ports_and_proto
+    if [[ "$ROLE" == "iran" ]]; then
+        check_iran_inbound_port_conflicts "$IR_IP" "$PORTS" "$TUN_NAME"
+    fi
     save_config
     if [[ "$ROLE" == "iran" ]]; then
         apply_iran
@@ -2739,6 +3413,100 @@ change_ports_wizard() {
         apply_foreign
     fi
     pause_key
+}
+
+manage_tunnels_menu() {
+    while true; do
+        if ! select_tunnel "Manage Tunnels -- Pick a tunnel"; then
+            return
+        fi
+        while true; do
+            local st
+            st="$(tunnel_runtime_state "$ROLE" "$MODE" "$WG_IF" "$AWG_IF" "$UDP2RAW_SERVICE_NAME" "$IR_IP")"
+            printf '\n%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
+            printf '%s|  TUNNEL: %-16s  [%s | %s | slot %s]%s\n' "$C_BOLD$C_CYAN" "$TUN_NAME" "${ROLE^^}" "$st" "$TUN_SLOT" "$C_RESET"
+            printf '%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
+            printf '  Route: %s -> %s | Mode: %s | Ports: %s (%s)\n' "$IR_IP" "$KH_IP" "$MODE" "$PORTS" "$PROTO"
+            printf '  Tun:   IR:%s <-> KH:%s | Sub: %s <-> %s | MSS: %s\n\n' "$IR_TUN_PORT" "$KH_TUN_PORT" "$TUN_IR_IP" "$TUN_KH_IP" "$MSS"
+            printf '  1) Show Foreign Setup Token (ODIN1:...)\n'
+            printf '  2) Change Inbound Ports & Protocol\n'
+            printf '  3) Change TCP MSS (currently %s)\n' "$MSS"
+            printf '  4) Restart THIS Tunnel Only\n'
+            printf '  5) Stop THIS Tunnel Only (Temporary)\n'
+            printf '  6) Delete THIS Tunnel Permanently\n'
+            printf '  0) Back\n'
+            local ch
+            read -r -p "Choose [0-6]: " ch
+            case "$ch" in
+                1)
+                    if [[ "$ROLE" == "iran" ]]; then
+                        printf '\nForeign Setup Token for [%s]:\n\n%s%s%s\n\n' "$TUN_NAME" "$C_BOLD$C_YELLOW" "$(encode_setup_token)" "$C_RESET"
+                    else
+                        warn "Setup Token is generated on the IRAN server."
+                    fi
+                    pause_key
+                    ;;
+                2)
+                    prompt_ports_and_proto
+                    if [[ "$ROLE" == "iran" ]]; then
+                        check_iran_inbound_port_conflicts "$IR_IP" "$PORTS" "$TUN_NAME"
+                    fi
+                    save_config
+                    if [[ "$ROLE" == "iran" ]]; then
+                        apply_iran
+                        printf '\nUpdated Setup Token:\n%s%s%s\n' "$C_YELLOW" "$(encode_setup_token)" "$C_RESET"
+                    else
+                        apply_foreign
+                    fi
+                    pause_key
+                    ;;
+                3)
+                    local new_mss
+                    read -r -p "New TCP MSS for [${TUN_NAME}] (536-1460) [1200]: " new_mss
+                    new_mss="${new_mss:-1200}"
+                    if [[ "$new_mss" =~ ^[0-9]+$ ]] && (( new_mss >= 536 && new_mss <= 1460 )); then
+                        MSS="$new_mss"
+                        save_config
+                        if [[ "$ROLE" == "foreign" ]]; then
+                            apply_foreign
+                        else
+                            log "Saved MSS=${MSS} for [${TUN_NAME}]."
+                        fi
+                    else
+                        err "Invalid MSS."
+                    fi
+                    pause_key
+                    ;;
+                4)
+                    TUN_ENABLED="1"
+                    save_config
+                    if [[ "$ROLE" == "iran" ]]; then apply_iran; else apply_foreign; fi
+                    pause_key
+                    ;;
+                5)
+                    teardown_runtime
+                    log "Tunnel [${TUN_NAME}] stopped (other tunnels unaffected)."
+                    pause_key
+                    ;;
+                6)
+                    local ans
+                    read -r -p "Permanently delete tunnel [${TUN_NAME}]? [y/N]: " ans
+                    if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+                        teardown_runtime
+                        rm -f "$CONF_FILE" "$WG_CONF" "$AWG_CONF"
+                        log "Tunnel [${TUN_NAME}] deleted (other tunnels unaffected)."
+                        pause_key
+                        break
+                    fi
+                    ;;
+                0) break ;;
+                *) err "Invalid choice." ;;
+            esac
+        done
+        if (( $(count_tunnels) <= 1 )); then
+            return
+        fi
+    done
 }
 
 # ==============================================================================
@@ -4501,8 +5269,7 @@ PYEOF
 
 canary_iran() {
     printf '\n%s=== LIVE DSR CANARY PROOF -- IRAN SIDE ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-    if ! load_config 2>/dev/null; then
-        err "No active configuration found. Set up Iran & Foreign first."
+    if ! select_tunnel "Select IRAN tunnel for Canary proof" "iran"; then
         pause_key
         return
     fi
@@ -4612,8 +5379,7 @@ canary_iran() {
 
 canary_foreign() {
     printf '\n%s=== LIVE DSR CANARY PROOF -- FOREIGN HTTP SERVER ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-    if ! load_config 2>/dev/null; then
-        err "No active configuration found. Set up Iran & Foreign first."
+    if ! select_tunnel "Select FOREIGN tunnel for Canary proof" "foreign"; then
         pause_key
         return
     fi
@@ -4952,8 +5718,7 @@ test_spoofing_manual() {
 
 test_active_health() {
     printf '\n%s=== ACTIVE TUNNEL HEALTH & TRAP AUDIT ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-    if ! load_config 2>/dev/null; then
-        err "No active configuration found at ${CONF_FILE}."
+    if ! select_tunnel "Select tunnel to audit"; then
         pause_key
         return
     fi
@@ -5003,11 +5768,11 @@ test_active_health() {
 
         gue|gue_udp2raw)
             if [[ "$MODE" == "gue_udp2raw" ]]; then
-                if systemctl is-active --quiet odin-udp2raw.service; then
-                    printf '%s[PASS]%s odin-udp2raw.service is active\n' "$C_GREEN" "$C_RESET"
-                    journalctl -u odin-udp2raw.service -n 5 --no-pager 2>/dev/null || true
+                if systemctl is-active --quiet "$UDP2RAW_SERVICE_NAME"; then
+                    printf '%s[PASS]%s %s is active\n' "$C_GREEN" "$C_RESET" "$UDP2RAW_SERVICE_NAME"
+                    journalctl -u "$UDP2RAW_SERVICE_NAME" -n 5 --no-pager 2>/dev/null || true
                 else
-                    printf '%s[FAIL]%s odin-udp2raw.service is NOT active\n' "$C_RED" "$C_RESET"
+                    printf '%s[FAIL]%s %s is NOT active\n' "$C_RED" "$C_RESET" "$UDP2RAW_SERVICE_NAME"
                 fi
                 printf '\n'
             fi
@@ -5111,7 +5876,7 @@ test_bandwidth_split() {
 
 test_tcpdump_helper() {
     install_pkgs tcpdump
-    load_config 2>/dev/null || true
+    select_tunnel "Select tunnel for tcpdump" 2>/dev/null || load_config 2>/dev/null || true
     local first_port="${PORTS%%,*}"
     first_port="${first_port:-45454}"
     local dev="${IFACE:-$(detect_iface)}"
@@ -5178,34 +5943,40 @@ testing_menu() {
 }
 
 # ==============================================================================
-# Status, Uninstall & Main Menu
+# Status, Uninstall & Main Menu (Multi-Tunnel v4.0)
 # ==============================================================================
 
-show_detailed_status() {
-    printf '\n%s=== ODIN TUNNEL -- DETAILED STATUS ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
-    if ! load_config 2>/dev/null; then
-        warn "No configuration saved at ${CONF_FILE}."
+list_tunnels_table() {
+    migrate_legacy_single_conf
+    local total
+    total="$(count_tunnels)"
+    if (( total == 0 )); then
+        warn "No tunnels configured yet. Run Option 1 (Iran) or Option 2 (Foreign)."
         return 0
     fi
-    printf 'Role:      %s\n' "$ROLE"
+    printf '\n%-14s %-4s %-7s %-11s %-33s %-15s %-10s\n' "NAME" "SLOT" "ROLE" "MODE" "ROUTE" "PORTS" "STATE"
+    printf '----------------------------------------------------------------------------------------------------\n'
+    local n st
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        load_tunnel "$n" || continue
+        st="$(tunnel_runtime_state "$ROLE" "$MODE" "$WG_IF" "$AWG_IF" "$UDP2RAW_SERVICE_NAME" "$IR_IP")"
+        printf '%-14s %-4s %-7s %-11s %-33s %-15s %-10s\n' \
+            "$TUN_NAME" "$TUN_SLOT" "${ROLE^^}" "$MODE" "${IR_IP} -> ${KH_IP}" "$PORTS" "$st"
+    done < <(list_tunnel_names)
+}
+
+show_single_tunnel_status() {
+    printf '\n%s=== TUNNEL [%s] (SLOT %s) ===%s\n' "$C_BOLD$C_CYAN" "$TUN_NAME" "$TUN_SLOT" "$C_RESET"
+    printf 'Role:      %s | Enabled: %s\n' "$ROLE" "$TUN_ENABLED"
     printf 'Mode:      %s\n' "$(mode_label "$MODE")"
-    printf 'Iran IP:   %s\n' "$IR_IP"
-    printf 'Foreign:   %s\n' "$KH_IP"
+    printf 'Route:     Iran %s -> Foreign %s\n' "$IR_IP" "$KH_IP"
     printf 'Ports:     %s (%s)\n' "$PORTS" "$PROTO"
-    printf 'Tun Ports: Iran=%s <-> Foreign=%s | MSS: %s | NIC: %s\n' "$IR_TUN_PORT" "$KH_TUN_PORT" "$MSS" "$IFACE"
-    printf 'Proxy:     %s (%s)\n' "$PROXY_MODE" "$(mask_proxy_url "$FALLBACK_PROXY")"
-    if [[ "$MODE" == "gue_udp2raw" ]]; then printf 'FakeTCP:   %s\n' "$RAW_PORT"; fi
+    printf 'Tun Ports: Iran=%s <-> Foreign=%s | Sub: %s <-> %s | MSS: %s | NIC: %s\n' \
+        "$IR_TUN_PORT" "$KH_TUN_PORT" "$TUN_IR_IP" "$TUN_KH_IP" "$MSS" "$IFACE"
+    if [[ "$MODE" == "gue_udp2raw" ]]; then printf 'FakeTCP:   %s (%s)\n' "$RAW_PORT" "$UDP2RAW_SERVICE_NAME"; fi
 
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        printf 'Service:   %s (%s)\n' \
-            "$(systemctl is-active odin-tunnel.service 2>/dev/null || echo inactive)" \
-            "$(systemctl is-enabled odin-tunnel.service 2>/dev/null || echo disabled)"
-    fi
-
-    printf '\n--- Policy Routing Rules ---\n'
-    ip -4 rule show
-
-    printf '\n--- Managed iptables Rules ---\n'
+    printf '\n--- Managed iptables Rules (%s) ---\n' "$IPT_COMMENT"
     local t
     for t in raw mangle nat filter; do
         iptables -t "$t" -S 2>/dev/null | grep -E -- "--comment \"?${IPT_COMMENT}\"?" | sed "s/^/[${t}] /" || true
@@ -5215,10 +5986,10 @@ show_detailed_status() {
         printf '\n--- IPVS Stats (OutBytes should stay 0) ---\n'
         ipvsadm -Ln --stats 2>/dev/null || true
     elif [[ "$MODE" == "wireguard" ]]; then
-        printf '\n--- WireGuard Status ---\n'
+        printf '\n--- WireGuard Status (%s) ---\n' "$WG_IF"
         wg show "$WG_IF" 2>/dev/null || echo "${WG_IF} not active"
     elif [[ "$MODE" == "amneziawg" ]]; then
-        printf '\n--- AmneziaWG Status ---\n'
+        printf '\n--- AmneziaWG Status (%s) ---\n' "$AWG_IF"
         awg show "$AWG_IF" 2>/dev/null || echo "${AWG_IF} not active"
     fi
 
@@ -5229,16 +6000,44 @@ show_detailed_status() {
     fi
 }
 
-uninstall_all() {
-    if load_config 2>/dev/null; then
-        teardown_runtime
-    else
-        clean_ipt_comment
-        clean_ipt_by_tag "$TEST_COMMENT"
-        stop_udp2raw_service
-        stop_wg_interfaces
-        restore_local_rule_to_0
+show_detailed_status() {
+    local target="${1:-}"
+    printf '\n%s=== ODIN TUNNEL v%s -- DETAILED STATUS ===%s\n' "$C_BOLD$C_CYAN" "$APP_VERSION" "$C_RESET"
+    load_global_prefs
+    printf 'Proxy:     %s (%s)\n' "$PROXY_MODE" "$(mask_proxy_url "$FALLBACK_PROXY")"
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        printf 'Service:   %s (%s)\n' \
+            "$(systemctl is-active odin-tunnel.service 2>/dev/null || echo inactive)" \
+            "$(systemctl is-enabled odin-tunnel.service 2>/dev/null || echo disabled)"
     fi
+
+    list_tunnels_table
+
+    printf '\n--- Policy Routing Rules ---\n'
+    ip -4 rule show
+
+    if [[ -n "$target" ]]; then
+        if load_tunnel "$target"; then
+            show_single_tunnel_status
+        else
+            err "Tunnel not found: ${target}"
+        fi
+        return 0
+    fi
+
+    local n
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        if load_tunnel "$n"; then
+            show_single_tunnel_status
+        fi
+    done < <(list_tunnel_names)
+}
+
+uninstall_all() {
+    teardown_all_tunnels
+    clean_ipt_by_tag "$TEST_COMMENT"
+    clean_ipt_by_tag "$CANARY_COMMENT"
     restore_sysctl_backup
 
     local dev="${IFACE:-$(detect_iface)}"
@@ -5246,29 +6045,42 @@ uninstall_all() {
         ethtool -K "$dev" tx on gso on tso on >/dev/null 2>&1 || true
     fi
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        systemctl disable --now odin-tunnel.service odin-offload-off.service odin-fix-rule0.service >/dev/null 2>&1 || true
-        rm -f "$SERVICE_FILE" "$UDP2RAW_SERVICE" /etc/systemd/system/odin-offload-off.service /etc/systemd/system/odin-fix-rule0.service
+        systemctl disable --now odin-tunnel.service odin-udp2raw.service odin-offload-off.service odin-fix-rule0.service >/dev/null 2>&1 || true
+        rm -f "$SERVICE_FILE" "$LEGACY_UDP2RAW_SERVICE" /etc/systemd/system/odin-udp2raw-*.service \
+            /etc/systemd/system/odin-offload-off.service /etc/systemd/system/odin-fix-rule0.service
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
-    rm -f "$CONF_FILE" "$INSTALL_BIN" "$CLI_LINK_1" "$CLI_LINK_2" "$TUNE_SYSCTL_FILE" "$LIMITS_FILE" "$WG_CONF" "$AWG_CONF"
+    rm -rf "$CONF_DIR" /etc/wireguard/wg-odin*.conf "${AWG_DIR}"/awg-odin*.conf
+    rm -f "$LEGACY_CONF_FILE" "${LEGACY_CONF_FILE}.v3-migrated" "$INSTALL_BIN" "$CLI_LINK_1" "$CLI_LINK_2" "$TUNE_SYSCTL_FILE" "$LIMITS_FILE"
     rmdir "$STATE_DIR" 2>/dev/null || true
     sysctl --system >/dev/null 2>&1 || true
-    log "Odin Tunnel completely uninstalled, CLI links removed, and defaults restored."
+    log "Odin Tunnel completely uninstalled (all tunnels, CLI links & services removed)."
 }
 
 print_banner() {
-    local status_line="Not configured yet"
-    local svc_state="inactive"
-    if load_config 2>/dev/null; then
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet odin-tunnel.service 2>/dev/null; then
-            svc_state="active"
-        fi
-        status_line="Role: ${ROLE^^} | Mode: ${MODE} | ${IR_IP} -> ${KH_IP} | Ports: ${PORTS} | Service: ${svc_state}"
+    migrate_legacy_single_conf
+    load_global_prefs
+    local total svc_state="inactive"
+    total="$(count_tunnels)"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet odin-tunnel.service 2>/dev/null; then
+        svc_state="active"
     fi
     printf '\n%s================================================================%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s              ODIN TUNNEL v%s  --  DSR L3 MANAGER             %s\n' "$C_BOLD$C_CYAN" "$APP_VERSION" "$C_RESET"
+    printf '%s           ODIN TUNNEL v%s  --  MULTI-TUNNEL DSR            %s\n' "$C_BOLD$C_CYAN" "$APP_VERSION" "$C_RESET"
     printf '%s================================================================%s\n' "$C_CYAN" "$C_RESET"
-    printf '  %s%s%s\n' "$C_YELLOW" "$status_line" "$C_RESET"
+    if (( total == 0 )); then
+        printf '  %sNo tunnels configured yet | Service: %s%s\n' "$C_YELLOW" "$svc_state" "$C_RESET"
+    else
+        printf '  %sConfigured Tunnels (%d) | Service: %s%s\n' "$C_YELLOW" "$total" "$svc_state" "$C_RESET"
+        local n st
+        while IFS= read -r n; do
+            [[ -n "$n" ]] || continue
+            load_tunnel "$n" || continue
+            st="$(tunnel_runtime_state "$ROLE" "$MODE" "$WG_IF" "$AWG_IF" "$UDP2RAW_SERVICE_NAME" "$IR_IP")"
+            printf '    [%s] %-12s | %-7s | %-9s | %s -> %s | P:%s | %s\n' \
+                "$TUN_SLOT" "$TUN_NAME" "${ROLE^^}" "$MODE" "$IR_IP" "$KH_IP" "$PORTS" "$st"
+        done < <(list_tunnel_names)
+    fi
     printf '  %sProxy: %s (%s)%s\n' "$C_DIM" "$PROXY_MODE" "$(mask_proxy_url "$FALLBACK_PROXY")" "$C_RESET"
     printf '%s----------------------------------------------------------------%s\n' "$C_CYAN" "$C_RESET"
 }
@@ -5276,54 +6088,40 @@ print_banner() {
 main_menu() {
     while true; do
         print_banner
-        printf '   1) Setup / Reconfigure IRAN Server (Director / Relay)\n'
-        printf '   2) Setup / Reconfigure FOREIGN Server (Exit / Real Server)\n'
-        printf '   3) Show Foreign Setup Token (ODIN1:...)\n'
-        printf '   4) Add / Change Inbound Ports\n'
-        printf '   5) Testing & Diagnostics (Pre-Flight v3 / DSR Canary / Audit)\n'
-        printf '   6) High-Traffic Performance & MSS Optimization (BBR/Buffers/Offload)\n'
-        printf '   7) Fallback Proxy Settings & Connectivity Test\n'
-        printf '   8) Show Detailed Status & Counters\n'
-        printf '   9) Restart Tunnel Service\n'
-        printf '  10) Stop Tunnel (Temporary)\n'
-        printf '  11) Uninstall Completely & Restore Defaults\n'
+        printf '   1) Add / Reconfigure IRAN Tunnel (Director / Relay)\n'
+        printf '   2) Add / Reconfigure FOREIGN Tunnel (Exit / Real Server)\n'
+        printf '   3) Manage Tunnels (Token / Ports / MSS / Restart / Stop / Delete)\n'
+        printf '   4) Testing & Diagnostics (Pre-Flight v3 / DSR Canary / Audit)\n'
+        printf '   5) High-Traffic Performance & MSS Optimization (BBR/Buffers/Offload)\n'
+        printf '   6) Fallback Proxy Settings & Connectivity Test\n'
+        printf '   7) Show Detailed Status & Counters (All Tunnels)\n'
+        printf '   8) Restart ALL Tunnels\n'
+        printf '   9) Stop ALL Tunnels (Temporary)\n'
+        printf '  10) Uninstall Completely & Restore Defaults\n'
         printf '   0) Exit\n'
         printf '%s================================================================%s\n' "$C_CYAN" "$C_RESET"
 
         local choice
-        read -r -p "Choose an option [0-11]: " choice
+        read -r -p "Choose an option [0-10]: " choice
         case "$choice" in
             1) wizard_iran ;;
             2) wizard_foreign ;;
-            3)
-                if load_config 2>/dev/null && [[ "$ROLE" == "iran" ]]; then
-                    printf '\nForeign Setup Token:\n\n%s%s%s\n\n' "$C_BOLD$C_YELLOW" "$(encode_setup_token)" "$C_RESET"
-                else
-                    warn "Setup Token is generated on the IRAN server after running Option 1."
-                fi
+            3) manage_tunnels_menu ;;
+            4) testing_menu ;;
+            5) performance_tuning_menu ;;
+            6) proxy_settings_menu ;;
+            7) show_detailed_status; pause_key ;;
+            8)
+                apply_all_tunnels
                 pause_key
                 ;;
-            4) change_ports_wizard ;;
-            5) testing_menu ;;
-            6) performance_tuning_menu ;;
-            7) proxy_settings_menu ;;
-            8) show_detailed_status; pause_key ;;
             9)
-                if load_config 2>/dev/null; then
-                    if [[ "$ROLE" == "iran" ]]; then apply_iran; else apply_foreign; fi
-                else
-                    err "No saved config found."
-                fi
+                teardown_all_tunnels
+                log "All Odin Tunnels stopped temporarily."
                 pause_key
                 ;;
             10)
-                load_config 2>/dev/null || true
-                teardown_runtime
-                log "Odin Tunnel stopped temporarily."
-                pause_key
-                ;;
-            11)
-                read -r -p "Are you sure you want to uninstall Odin Tunnel completely? [y/N]: " ans
+                read -r -p "Are you sure you want to uninstall ALL Odin Tunnels completely? [y/N]: " ans
                 if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
                     uninstall_all
                 fi
@@ -5337,19 +6135,20 @@ main_menu() {
 
 usage() {
     cat <<EOF
-${APP_NAME} v${APP_VERSION}
+${APP_NAME} v${APP_VERSION} (Multi-Tunnel DSR)
 
 Usage:
-  sudo odin-tunnel              Open interactive setup & testing menu
-  sudo odin-tunnel install      Self-install to /usr/local/sbin & create CLI links
-  sudo odin-tunnel update       Download latest version from GitHub & update CLI
-  sudo odin-tunnel apply        Apply saved configuration + high-traffic tuning
-  sudo odin-tunnel tune         Apply high-traffic kernel/NIC tuning only
-  sudo odin-tunnel fix-rule0    Verify removal of priority-0 local lookup rule
-  sudo odin-tunnel stop         Stop active runtime rules
-  sudo odin-tunnel status       Show detailed status and counters
-  sudo odin-tunnel proxy-test   Test direct vs fallback proxy connectivity
-  sudo odin-tunnel uninstall    Remove all rules, configs, CLI links & services
+  sudo odin-tunnel                  Open interactive multi-tunnel menu
+  sudo odin-tunnel list             List all configured tunnels and their status
+  sudo odin-tunnel apply [name]     Apply all enabled tunnels (or one by name)
+  sudo odin-tunnel stop [name]      Stop all tunnels (or one by name)
+  sudo odin-tunnel status [name]    Show detailed status (all or one by name)
+  sudo odin-tunnel install          Self-install to /usr/local/sbin & create CLI links
+  sudo odin-tunnel update           Download latest version from GitHub & update CLI
+  sudo odin-tunnel tune             Apply high-traffic kernel/NIC tuning only
+  sudo odin-tunnel fix-rule0        Verify removal of priority-0 local lookup rule
+  sudo odin-tunnel proxy-test       Test direct vs fallback proxy connectivity
+  sudo odin-tunnel uninstall        Remove all tunnels, configs, CLI links & services
 
 Environment Overrides:
   ODIN_PROXY="http://user:pass@host:port"   Override fallback proxy URL
@@ -5359,6 +6158,7 @@ EOF
 
 main() {
     local cmd="${1:-menu}"
+    local arg2="${2:-}"
     case "$cmd" in
         -h|--help)
             usage
@@ -5374,6 +6174,10 @@ main() {
             self_install_cli 0 1
             log "Update complete! Run: sudo odin-tunnel"
             ;;
+        list)
+            require_root
+            list_tunnels_table
+            ;;
         menu)
             require_root
             self_install_cli 0
@@ -5382,21 +6186,19 @@ main() {
         apply)
             require_root
             self_install_cli 1
-            load_config || die "Config file not found: ${CONF_FILE}"
-            if [[ "$ROLE" == "iran" ]]; then
-                apply_iran
-            elif [[ "$ROLE" == "foreign" ]]; then
-                apply_foreign
+            if [[ -n "$arg2" ]]; then
+                load_tunnel "$arg2" || die "Tunnel not found: ${arg2}"
+                if [[ "$ROLE" == "iran" ]]; then apply_iran; else apply_foreign; fi
             else
-                die "Invalid ROLE in ${CONF_FILE}: ${ROLE}"
+                apply_all_tunnels
             fi
             ;;
         tune)
             require_root
             self_install_cli 1
-            load_config 2>/dev/null || true
+            load_global_prefs
             HIGH_TRAFFIC_TUNE="on"
-            apply_high_traffic_tuning "${ROLE:-generic}"
+            apply_high_traffic_tuning "generic"
             ;;
         fix-rule0)
             require_root
@@ -5404,16 +6206,20 @@ main() {
             ;;
         stop)
             require_root
-            load_config 2>/dev/null || true
-            teardown_runtime
+            if [[ -n "$arg2" ]]; then
+                load_tunnel "$arg2" || die "Tunnel not found: ${arg2}"
+                teardown_runtime
+            else
+                teardown_all_tunnels
+            fi
             ;;
         status)
             require_root
-            show_detailed_status
+            show_detailed_status "$arg2"
             ;;
         proxy-test)
             require_root
-            load_config 2>/dev/null || true
+            load_global_prefs
             test_proxy_connectivity
             ;;
         uninstall)
