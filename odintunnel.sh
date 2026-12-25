@@ -1,4 +1,4 @@
-script_content = r'''#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # ==============================================================================
@@ -602,10 +602,10 @@ proxy_settings_menu() {
                 if [[ "$pm" == "auto" || "$pm" == "always" || "$pm" == "off" ]]; then
                     PROXY_MODE="$pm"
                     USE_PROXY_NOW="0"
-                    [[ "$PROXY_MODE" == "always" ]] && USE_PROXY_NOW="1"
+                    if [[ "$PROXY_MODE" == "always" ]]; then USE_PROXY_NOW="1"; fi
                     load_config 2>/dev/null || true
                     PROXY_MODE="$pm"
-                    [[ -f "$CONF_FILE" ]] && save_config
+                    if [[ -f "$CONF_FILE" ]]; then save_config; fi
                     log "Proxy mode updated to: ${PROXY_MODE}"
                 else
                     err "Invalid mode. Choose auto, always, or off."
@@ -619,7 +619,7 @@ proxy_settings_menu() {
                     load_config 2>/dev/null || true
                     FALLBACK_PROXY="$np"
                     USE_PROXY_NOW="0"
-                    [[ -f "$CONF_FILE" ]] && save_config
+                    if [[ -f "$CONF_FILE" ]]; then save_config; fi
                     log "Fallback proxy updated: $(mask_proxy_url "$FALLBACK_PROXY")"
                 fi
                 pause_key
@@ -629,7 +629,7 @@ proxy_settings_menu() {
                 FALLBACK_PROXY="$DEFAULT_FALLBACK_PROXY"
                 PROXY_MODE="$DEFAULT_PROXY_MODE"
                 USE_PROXY_NOW="0"
-                [[ -f "$CONF_FILE" ]] && save_config
+                if [[ -f "$CONF_FILE" ]]; then save_config; fi
                 log "Reset to default fallback proxy."
                 pause_key
                 ;;
@@ -638,7 +638,7 @@ proxy_settings_menu() {
                 FALLBACK_PROXY=""
                 PROXY_MODE="off"
                 USE_PROXY_NOW="0"
-                [[ -f "$CONF_FILE" ]] && save_config
+                if [[ -f "$CONF_FILE" ]]; then save_config; fi
                 log "Fallback proxy cleared and disabled."
                 pause_key
                 ;;
@@ -684,7 +684,7 @@ install_pkgs() {
         for u in "${uniq_pkgs[@]}"; do
             [[ "$u" == "$p" ]] && { seen=1; break; }
         done
-        (( seen == 0 )) && uniq_pkgs+=("$p")
+        if (( seen == 0 )); then uniq_pkgs+=("$p"); fi
     done
 
     log "Installing missing packages: ${uniq_pkgs[*]}"
@@ -846,9 +846,11 @@ awg_fix_dpkg_if_needed() {
 
 awg_find_latest_src_dir() {
     local d latest=""
-    for d in /usr/src/amneziawg-*; do
-        [[ -d "$d" && -f "${d}/dkms.conf" ]] && latest="$d"
-    done
+    while IFS= read -r d; do
+        if [[ -n "$d" && -d "$d" && -f "${d}/dkms.conf" ]]; then
+            latest="$d"
+        fi
+    done < <(ls -1d /usr/src/amneziawg-* 2>/dev/null | sort -V || true)
     printf '%s' "$latest"
 }
 
@@ -1080,13 +1082,14 @@ ensure_amneziawg() {
 
     # Fast path: tools and kernel module already work
     if command -v awg >/dev/null 2>&1 && command -v awg-quick >/dev/null 2>&1; then
-        if awg_try_load_module; then
+        load_rc=0
+        awg_try_load_module || load_rc=$?
+        if (( load_rc == 0 )); then
             awg_fix_dpkg_if_needed
             log "AmneziaWG tools and kernel module are ready."
             return 0
-        else
-            load_rc=$?
-            (( load_rc == 2 )) && return 1
+        elif (( load_rc == 2 )); then
+            return 1
         fi
     fi
 
@@ -1171,12 +1174,11 @@ ensure_amneziawg() {
                 smart_apt_install amneziawg-tools || true
 
             # If dpkg halted during amneziawg-dkms postinst (e.g. Linux 5.15 timer_delete error), patch & rebuild now
-            if ! awg_try_load_module; then
-                load_rc=$?
-                if (( load_rc != 2 )) && [[ -n "$(awg_find_latest_src_dir)" ]]; then
-                    log "Kernel module did not load after apt install; running automated DKMS patch & rebuild..."
-                    patch_and_rebuild_amneziawg_dkms || true
-                fi
+            load_rc=0
+            awg_try_load_module || load_rc=$?
+            if (( load_rc != 0 && load_rc != 2 )) && [[ -n "$(awg_find_latest_src_dir)" ]]; then
+                log "Kernel module did not load after apt install; running automated DKMS patch & rebuild..."
+                patch_and_rebuild_amneziawg_dkms || true
             fi
 
             awg_fix_dpkg_if_needed
@@ -1393,7 +1395,7 @@ decode_test_token() {
             IR_IP)       T_IR_IP="$v" ;;
             CTRL_PORT)   T_CTRL_PORT="$v" ;;
             SPOOF_PORTS) T_SPOOF_PORTS="$v" ;;
-            SPOOF_PORT)  [[ -z "$T_SPOOF_PORTS" ]] && T_SPOOF_PORTS="$v" ;;
+            SPOOF_PORT)  if [[ -z "$T_SPOOF_PORTS" ]]; then T_SPOOF_PORTS="$v"; fi ;;
             P_GUE)       T_P_GUE="$v" ;;
             P_WG)        T_P_WG="$v" ;;
             P_AWG)       T_P_AWG="$v" ;;
@@ -2186,7 +2188,7 @@ wizard_foreign() {
                 printf '  Foreign:   %s\n' "$KH_IP"
                 printf '  Ports:     %s (%s)\n' "$PORTS" "$PROTO"
                 printf '  Tun Port:  %s | MSS: %s\n' "$TUN_PORT" "$MSS"
-                [[ "$MODE" == "gue_udp2raw" ]] && printf '  FakeTCP:   %s\n' "$RAW_PORT"
+                if [[ "$MODE" == "gue_udp2raw" ]]; then printf '  FakeTCP:   %s\n' "$RAW_PORT"; fi
                 break
             else
                 err "Invalid Setup Token. Make sure you copied the full ODIN1:... string."
@@ -2284,7 +2286,7 @@ change_ports_wizard() {
 # ==============================================================================
 
 cleanup_ir_test() {
-    (( _ODIN_IR_TEST_CLEANED == 1 )) && return 0
+    if (( _ODIN_IR_TEST_CLEANED == 1 )); then return 0; fi
     _ODIN_IR_TEST_CLEANED=1
     trap - INT TERM
     clean_ipt_by_tag "$TEST_COMMENT"
@@ -2292,7 +2294,7 @@ cleanup_ir_test() {
 }
 
 cleanup_kh_test() {
-    (( _ODIN_KH_TEST_CLEANED == 1 )) && return 0
+    if (( _ODIN_KH_TEST_CLEANED == 1 )); then return 0; fi
     _ODIN_KH_TEST_CLEANED=1
     trap - INT TERM
     clean_ipt_by_tag "$TEST_COMMENT"
@@ -2312,12 +2314,12 @@ open_test_port_rules_iran() {
 
     IFS=',' read -r -a plist <<< "${T_P_GUE},${T_P_WG},${T_P_AWG}"
     for p in "${plist[@]}"; do
-        valid_port "$p" && iptables -I OUTPUT 1 -p udp --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        if valid_port "$p"; then iptables -I OUTPUT 1 -p udp --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
     done
 
     IFS=',' read -r -a plist <<< "$T_P_TCP"
     for p in "${plist[@]}"; do
-        valid_port "$p" && iptables -I OUTPUT 1 -p tcp --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        if valid_port "$p"; then iptables -I OUTPUT 1 -p tcp --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
     done
 
     iptables -I OUTPUT 1 -p 4 -m comment --comment "$TEST_COMMENT" -j ACCEPT
@@ -2328,12 +2330,12 @@ open_test_port_rules_foreign() {
     local p
     IFS=',' read -r -a plist <<< "${T_P_GUE},${T_P_WG},${T_P_AWG}"
     for p in "${plist[@]}"; do
-        valid_port "$p" && iptables -I INPUT 1 -p udp -s "$T_IR_IP" --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        if valid_port "$p"; then iptables -I INPUT 1 -p udp -s "$T_IR_IP" --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
     done
 
     IFS=',' read -r -a plist <<< "$T_P_TCP"
     for p in "${plist[@]}"; do
-        valid_port "$p" && iptables -I INPUT 1 -p tcp -s "$T_IR_IP" --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        if valid_port "$p"; then iptables -I INPUT 1 -p tcp -s "$T_IR_IP" --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
     done
 
     iptables -I INPUT 1 -p 4 -s "$T_IR_IP" -m comment --comment "$TEST_COMMENT" -j ACCEPT
@@ -2380,12 +2382,12 @@ token_test_iran() {
     use_def="${use_def:-Y}"
     if [[ "${use_def,,}" != "y" && "${use_def,,}" != "yes" ]]; then
         local inp
-        read -r -p "Control TCP port [${T_CTRL_PORT}]: " inp; inp="${inp:-$T_CTRL_PORT}"; valid_port "$inp" && T_CTRL_PORT="$inp"
-        read -r -p "Spoof test port(s) [${T_SPOOF_PORTS}]: " inp; inp="${inp:-$T_SPOOF_PORTS}"; inp="${inp// /}"; valid_ports_list "$inp" && T_SPOOF_PORTS="$inp"
-        read -r -p "Standard GUE UDP port(s) [${T_P_GUE}]: " inp; inp="${inp:-$T_P_GUE}"; inp="${inp// /}"; valid_ports_list "$inp" && T_P_GUE="$inp"
-        read -r -p "WireGuard UDP port(s) [${T_P_WG}]: " inp; inp="${inp:-$T_P_WG}"; inp="${inp// /}"; valid_ports_list "$inp" && T_P_WG="$inp"
-        read -r -p "AmneziaWG UDP port(s) [${T_P_AWG}]: " inp; inp="${inp:-$T_P_AWG}"; inp="${inp// /}"; valid_ports_list "$inp" && T_P_AWG="$inp"
-        read -r -p "Advanced GUE (udp2raw) TCP port(s) [${T_P_TCP}]: " inp; inp="${inp:-$T_P_TCP}"; inp="${inp// /}"; valid_ports_list "$inp" && T_P_TCP="$inp"
+        read -r -p "Control TCP port [${T_CTRL_PORT}]: " inp; inp="${inp:-$T_CTRL_PORT}"; if valid_port "$inp"; then T_CTRL_PORT="$inp"; fi
+        read -r -p "Spoof test port(s) [${T_SPOOF_PORTS}]: " inp; inp="${inp:-$T_SPOOF_PORTS}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_SPOOF_PORTS="$inp"; fi
+        read -r -p "Standard GUE UDP port(s) [${T_P_GUE}]: " inp; inp="${inp:-$T_P_GUE}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_GUE="$inp"; fi
+        read -r -p "WireGuard UDP port(s) [${T_P_WG}]: " inp; inp="${inp:-$T_P_WG}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_WG="$inp"; fi
+        read -r -p "AmneziaWG UDP port(s) [${T_P_AWG}]: " inp; inp="${inp:-$T_P_AWG}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_AWG="$inp"; fi
+        read -r -p "Advanced GUE (udp2raw) TCP port(s) [${T_P_TCP}]: " inp; inp="${inp:-$T_P_TCP}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_TCP="$inp"; fi
     fi
 
     if port_is_listening_tcp "$T_CTRL_PORT"; then
@@ -2781,7 +2783,7 @@ token_test_foreign() {
         if decode_test_token "$token"; then
             log "Token decoded: Iran=${T_IR_IP} | Ctrl=${T_CTRL_PORT} | Spoof=[${T_SPOOF_PORTS}]"
             printf '  GUE=[%s] | WG=[%s] | AWG=[%s] | AdvGUE=[%s]\n' "$T_P_GUE" "$T_P_WG" "$T_P_AWG" "$T_P_TCP"
-            [[ -n "$T_EXTRA_IPS" ]] && printf '  Extra Iran IPs (from token): %s\n' "$T_EXTRA_IPS"
+            if [[ -n "$T_EXTRA_IPS" ]]; then printf '  Extra Iran IPs (from token): %s\n' "$T_EXTRA_IPS"; fi
             break
         else
             err "Invalid Test Token. Make sure you copied the full ODINT2:... (or ODINT1:...) string."
@@ -3566,7 +3568,7 @@ test_active_health() {
             else
                 tool="awg"; tun_dev="$AWG_IF"
             fi
-            [[ "$ROLE" == "iran" ]] && peer_tun_ip="$TUN_KH_IP" || peer_tun_ip="$TUN_IR_IP"
+            if [[ "$ROLE" == "iran" ]]; then peer_tun_ip="$TUN_KH_IP"; else peer_tun_ip="$TUN_IR_IP"; fi
 
             if ip link show dev "$tun_dev" >/dev/null 2>&1; then
                 printf '%s[PASS]%s Interface %s is UP\n' "$C_GREEN" "$C_RESET" "$tun_dev"
@@ -3740,7 +3742,7 @@ show_detailed_status() {
     printf 'Ports:     %s (%s)\n' "$PORTS" "$PROTO"
     printf 'Tun Port:  %s | MSS: %s | NIC: %s\n' "$TUN_PORT" "$MSS" "$IFACE"
     printf 'Proxy:     %s (%s)\n' "$PROXY_MODE" "$(mask_proxy_url "$FALLBACK_PROXY")"
-    [[ "$MODE" == "gue_udp2raw" ]] && printf 'FakeTCP:   %s\n' "$RAW_PORT"
+    if [[ "$MODE" == "gue_udp2raw" ]]; then printf 'FakeTCP:   %s\n' "$RAW_PORT"; fi
 
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         printf 'Service:   %s (%s)\n' \
@@ -3849,7 +3851,7 @@ main_menu() {
             7) show_detailed_status; pause_key ;;
             8)
                 if load_config 2>/dev/null; then
-                    [[ "$ROLE" == "iran" ]] && apply_iran || apply_foreign
+                    if [[ "$ROLE" == "iran" ]]; then apply_iran; else apply_foreign; fi
                 else
                     err "No saved config found."
                 fi
@@ -3940,93 +3942,3 @@ main() {
 }
 
 main "$@"
-'''
-
-with open("odin-tunnel.sh", "w", encoding="utf-8", newline="\n") as f:
-    f.write(script_content)
-
-import subprocess, re, ast, struct, socket
-
-print(f"Written odin-tunnel.sh ({len(script_content.splitlines())} lines, {len(script_content)} bytes)")
-
-# 1. Bash syntax check
-res = subprocess.run(["bash", "-n", "odin-tunnel.sh"], capture_output=True, text=True)
-print("bash -n rc:", res.returncode)
-if res.stderr:
-    print("bash -n stderr:", res.stderr)
-
-# 2. Check no Persian/Arabic characters anywhere in the file
-non_ascii = [(i+1, line) for i, line in enumerate(script_content.splitlines()) if any('\u0600' <= ch <= '\u06FF' for ch in line)]
-print("Persian/Arabic chars found:", len(non_ascii))
-
-# 3. Extract and compile embedded Python heredocs
-py_blocks = re.findall(r"python3 [^\n]*<<'PYEOF'[^\n]*\n(.*?)\nPYEOF", script_content, flags=re.DOTALL)
-print(f"Embedded Python blocks found: {len(py_blocks)}")
-for idx, blk in enumerate(py_blocks, 1):
-    ast.parse(blk)
-    print(f"  Block {idx} ({len(blk.splitlines())} lines): syntax OK")
-
-# 4. Unit-test regexes and raw packet builders from blocks
-tcp_pat = re.compile(
-    r"\bIP\s+(\d+\.\d+\.\d+\.\d+)\.(\d+)\s+>\s+(\d+\.\d+\.\d+\.\d+)\.(\d+):\s+Flags\s+\[([^\]]+)\](?:.*?\bseq\s+(\d+))?"
-)
-udp_pat = re.compile(
-    r"\bIP\s+(\d+\.\d+\.\d+\.\d+)\.(\d+)\s+>\s+(\d+\.\d+\.\d+\.\d+)\.(\d+):\s+UDP,\s+length\s+(\d+)",
-    re.IGNORECASE,
-)
-
-sample_lines = [
-    "14:06:57.790691 eth0  In  IP 95.135.125.87.2475 > 94.182.104.85.19444: Flags [S], seq 1513881601, win 64240, length 0",
-    "14:06:57.790691 eth0  In  IP 1.2.3.4.45454 > 94.182.104.85.19444: Flags [S.], seq 1513881602, ack 1513889379, win 64240, length 0",
-    "14:06:57.790691 ens3  Out IP 94.182.104.85.2087 > 84.47.254.17.19444: Flags [S.], seq 1513881603, ack 999, length 0",
-    "14:06:57.790691 eth0  In  IP 1.2.3.4.48001 > 94.182.104.85.19444: UDP, length 29",
-    "14:06:57.790691 eth0  In  IP 5.75.200.27.55574 > 94.182.104.85.19444: Flags [S], seq 735534092, win 64240, length 0",
-]
-seq_prefix = 0x5A3C0000
-for sl in sample_lines:
-    if " Out " in sl:
-        print("  SKIP Out:", sl[:45])
-        continue
-    mt = tcp_pat.search(sl)
-    if mt:
-        seq = int(mt.group(6))
-        match = (seq & 0xFFFF0000) == seq_prefix
-        print(f"  TCP src={mt.group(1)} dst={mt.group(3)}:{mt.group(4)} flags={mt.group(5)} seq={seq} tag_match={match}")
-        continue
-    mu = udp_pat.search(sl)
-    if mu:
-        print(f"  UDP src={mu.group(1)}:{mu.group(2)} dst={mu.group(3)}:{mu.group(4)} len={mu.group(5)}")
-
-# Verify packet builders + checksums mathematically
-ns = {}
-def extract_fn(block, name):
-    m = re.search(rf"(def {name}\(.*?)(?=\ndef |\n[A-Za-z_#]|\Z)", block, flags=re.DOTALL)
-    assert m, f"Missing {name}"
-    return m.group(1)
-
-b2 = py_blocks[1]
-exec("import socket, struct\n" + extract_fn(b2, "checksum16") + "\n" + extract_fn(b2, "build_raw_tcp") + "\n" + extract_fn(b2, "build_raw_udp"), ns)
-
-p_syn = ns["build_raw_tcp"]("1.2.3.4", "94.182.104.85", 45454, 19444, 0x5A3C0001, syn_ack=False, ip_id=101)
-p_sa = ns["build_raw_tcp"]("94.184.37.87", "94.182.104.85", 45454, 19444, 0x5A3C0002, syn_ack=True, ip_id=102)
-p_udp = ns["build_raw_udp"]("1.2.3.4", "94.182.104.85", 48001, 19444, b"A"*29, ip_id=103)
-
-assert len(p_syn) == 40 and ns["checksum16"](p_syn[:20]) == 0
-assert len(p_sa) == 40 and ns["checksum16"](p_sa[:20]) == 0
-assert len(p_udp) == 20 + 8 + 29 and ns["checksum16"](p_udp[:20]) == 0
-
-# Verify TCP checksum = 0 over pseudo + tcp hdr
-def verify_l4(pkt, proto):
-    ip_h = pkt[:20]
-    l4 = pkt[20:]
-    src_b, dst_b = ip_h[12:16], ip_h[16:20]
-    pseudo = struct.pack("!4s4sBBH", src_b, dst_b, 0, proto, len(l4))
-    return ns["checksum16"](pseudo + l4) == 0
-
-assert verify_l4(p_syn, 6), "TCP SYN checksum invalid"
-assert verify_l4(p_sa, 6), "TCP SYN-ACK checksum invalid"
-assert verify_l4(p_udp, 17), "UDP checksum invalid"
-# Verify flags bytes
-assert p_syn[20 + 13] == 0x02
-assert p_sa[20 + 13] == 0x12
-print("Raw IP/TCP/UDP checksums and flags: ALL VERIFIED OK")
