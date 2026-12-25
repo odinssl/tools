@@ -11,25 +11,30 @@ set -euo pipefail
 #   4. AmneziaWG DSR      (Obfuscated anti-DPI WireGuard with policy-routed DSR)
 #
 # Features:
+#   - Auto self-installer: installs to /usr/local/sbin/odin-tunnel.sh and creates
+#     global CLI commands `odin-tunnel` and `odintunnel` on first run
+#   - High-Traffic DSR & Kernel Optimization Engine (persistent BBR + fq, 64MB
+#     TCP/UDP buffers, high-PPS backlog/budget, RPS multi-core steering, NIC
+#     txqueuelen, Foreign offload guard, 1M file descriptors, MSS 1200 default)
 #   - One-token setup (ODIN1:) with symmetric OR asymmetric tunnel ports
-#   - Realistic Pre-Flight diagnostics (ODINT3:, backward-compatible with ODINT2/1):
-#     control SYN/SYN-ACK/UDP, real-option SYN-ACK on actual Xray sport, large
-#     1200B PSH+ACK, ECMP, exact symmetric vs asymmetric bound-socket WG/AWG
-#     handshake bursts + sustained data, local trap audit (pref 0, offload, x-ui)
+#   - Realistic Pre-Flight diagnostics (ODINT3:, backward-compatible with ODINT2/1)
 #   - Live End-to-End DSR Canary HTTP proof (real kernel TCP + MSS + bandwidth split)
-#   - Automated AmneziaWG DKMS compatibility patching (Linux < 6.2 timer_delete /
-#     timer_delete_sync, missing gcc-XX detection, dpkg recovery)
+#   - Automated AmneziaWG DKMS compatibility patching (Linux < 6.2 timer_delete)
 #   - Automatic direct-to-proxy fallback for apt, Launchpad PPA, GPG & downloads
 #   - Safe legacy cleanup for dsr-gue / dsr-tunnel-manager installations
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.2.1"
+APP_VERSION="3.3.0"
 
 CONF_FILE="/etc/odin-tunnel.conf"
 STATE_DIR="/var/lib/odin-tunnel"
 SYSCTL_BAK="${STATE_DIR}/orig.sysctl"
 INSTALL_BIN="/usr/local/sbin/odin-tunnel.sh"
+CLI_LINK_1="/usr/local/bin/odin-tunnel"
+CLI_LINK_2="/usr/local/bin/odintunnel"
+TUNE_SYSCTL_FILE="/etc/sysctl.d/99-odin-tune.conf"
+LIMITS_FILE="/etc/security/limits.d/99-odin-limits.conf"
 SERVICE_FILE="/etc/systemd/system/odin-tunnel.service"
 UDP2RAW_SERVICE="/etc/systemd/system/odin-udp2raw.service"
 UDP2RAW_BIN="/usr/local/bin/udp2raw"
@@ -81,8 +86,10 @@ IR_TUN_PORT=""
 KH_TUN_PORT=""
 RAW_PORT="4433"
 RAW_KEY=""
-MSS="1360"
+MSS="1200"
 IFACE=""
+HIGH_TRAFFIC_TUNE="on"
+DISABLE_OFFLOAD="on"
 FALLBACK_PROXY="${ODIN_PROXY:-$DEFAULT_FALLBACK_PROXY}"
 PROXY_MODE="${ODIN_PROXY_MODE:-$DEFAULT_PROXY_MODE}"
 USE_PROXY_NOW="0"
@@ -325,11 +332,11 @@ mode_label() {
 
 default_mss_for_mode() {
     case "$1" in
-        gue)         echo "1360" ;;
-        gue_udp2raw) echo "1280" ;;
-        wireguard)   echo "1300" ;;
-        amneziawg)   echo "1280" ;;
-        *)           echo "1340" ;;
+        gue)         echo "1340" ;;
+        gue_udp2raw) echo "1200" ;;
+        wireguard)   echo "1200" ;;
+        amneziawg)   echo "1200" ;;
+        *)           echo "1200" ;;
     esac
 }
 
@@ -1307,6 +1314,8 @@ RAW_PORT="${RAW_PORT}"
 RAW_KEY="${RAW_KEY}"
 MSS="${MSS}"
 IFACE="${IFACE}"
+HIGH_TRAFFIC_TUNE="${HIGH_TRAFFIC_TUNE}"
+DISABLE_OFFLOAD="${DISABLE_OFFLOAD}"
 FALLBACK_PROXY="${FALLBACK_PROXY}"
 PROXY_MODE="${PROXY_MODE}"
 IR_PRIV="${IR_PRIV}"
@@ -1333,6 +1342,8 @@ load_config() {
     source "$CONF_FILE"
     FALLBACK_PROXY="${ODIN_PROXY:-${FALLBACK_PROXY:-$DEFAULT_FALLBACK_PROXY}}"
     PROXY_MODE="${ODIN_PROXY_MODE:-${PROXY_MODE:-$DEFAULT_PROXY_MODE}}"
+    HIGH_TRAFFIC_TUNE="${HIGH_TRAFFIC_TUNE:-on}"
+    DISABLE_OFFLOAD="${DISABLE_OFFLOAD:-on}"
     normalize_tun_ports
     return 0
 }
@@ -1760,6 +1771,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=${exec_cmd}
+LimitNOFILE=1048576
 Restart=always
 RestartSec=2
 
@@ -1958,6 +1970,7 @@ apply_iran() {
             ;;
     esac
 
+    apply_high_traffic_tuning "iran"
     log "Odin Tunnel (Iran Director) applied: $(mode_label "$MODE") | ${IR_IP} -> ${KH_IP} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO})"
 }
 
@@ -2080,6 +2093,7 @@ apply_foreign() {
     iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --tcp-flags SYN,RST SYN \
         -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
 
+    apply_high_traffic_tuning "foreign"
     log "Odin Tunnel (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
     check_foreign_listeners
 }
@@ -2106,18 +2120,271 @@ check_foreign_listeners() {
     done
 }
 
-install_persistence() {
+# ==============================================================================
+# Self-Installer (Global `odin-tunnel` CLI) & High-Traffic Optimization Engine
+# ==============================================================================
+
+self_install_cli() {
+    local quiet="${1:-0}"
     local self_path=""
-    self_path="$(readlink -f "$0" 2>/dev/null || true)"
-    if [[ -n "$self_path" && -f "$self_path" && "$self_path" != "$INSTALL_BIN" ]]; then
-        cp -f "$self_path" "$INSTALL_BIN"
-        chmod 755 "$INSTALL_BIN"
+    if [[ -e "$0" ]]; then
+        self_path="$(readlink -f "$0" 2>/dev/null || true)"
     fi
 
+    if [[ -n "$self_path" && -f "$self_path" && -s "$self_path" && "$self_path" != /dev/fd/* && "$self_path" != /proc/* ]]; then
+        mkdir -p "$(dirname "$INSTALL_BIN")"
+        if [[ "$self_path" != "$INSTALL_BIN" ]]; then
+            if [[ ! -f "$INSTALL_BIN" ]] || ! cmp -s "$self_path" "$INSTALL_BIN" 2>/dev/null; then
+                cp -f "$self_path" "$INSTALL_BIN"
+                chmod 755 "$INSTALL_BIN"
+                if [[ "$quiet" != "1" ]]; then
+                    log "Installed Odin Tunnel v${APP_VERSION} to ${INSTALL_BIN}"
+                fi
+            fi
+        else
+            chmod 755 "$INSTALL_BIN" 2>/dev/null || true
+        fi
+    elif [[ -n "${ODIN_SCRIPT_URL:-}" && ! -x "$INSTALL_BIN" ]]; then
+        mkdir -p "$(dirname "$INSTALL_BIN")"
+        if smart_curl -fsSL "$ODIN_SCRIPT_URL" -o "$INSTALL_BIN" 2>/dev/null; then
+            chmod 755 "$INSTALL_BIN"
+            if [[ "$quiet" != "1" ]]; then
+                log "Downloaded & installed Odin Tunnel to ${INSTALL_BIN}"
+            fi
+        fi
+    elif [[ ! -x "$INSTALL_BIN" && "$quiet" != "1" ]]; then
+        warn "Running from a pipe/process substitution; save script to ${INSTALL_BIN} once to enable global 'odin-tunnel' command & reboot persistence."
+    fi
+
+    if [[ -x "$INSTALL_BIN" ]]; then
+        ln -sf "$INSTALL_BIN" "$CLI_LINK_1" 2>/dev/null || true
+        ln -sf "$INSTALL_BIN" "$CLI_LINK_2" 2>/dev/null || true
+    fi
+}
+
+enable_nic_rps() {
+    local dev="$1"
+    [[ -n "$dev" && -d "/sys/class/net/${dev}/queues" ]] || return 0
+    local cpus mask q
+    cpus="$(nproc 2>/dev/null || echo 1)"
+    if (( cpus <= 1 )); then
+        return 0
+    fi
+    if (( cpus >= 32 )); then
+        mask="ffffffff"
+    else
+        mask="$(printf '%x' $(( (1 << cpus) - 1 )))"
+    fi
+    local applied=0
+    for q in /sys/class/net/"${dev}"/queues/rx-*/rps_cpus; do
+        [[ -w "$q" ]] || continue
+        printf '%s' "$mask" > "$q" 2>/dev/null && applied=1 || true
+    done
+    if (( applied == 1 )); then
+        sysctl -w net.core.rps_sock_flow_entries=32768 >/dev/null 2>&1 || true
+        for q in /sys/class/net/"${dev}"/queues/rx-*/rps_flow_cnt; do
+            [[ -w "$q" ]] || continue
+            printf '4096' > "$q" 2>/dev/null || true
+        done
+    fi
+}
+
+apply_high_traffic_tuning() {
+    local role_hint="${1:-${ROLE:-generic}}"
+    local dev="${IFACE:-$(detect_iface)}"
+
+    if [[ "${HIGH_TRAFFIC_TUNE:-on}" != "on" ]]; then
+        log "High-traffic kernel tuning is disabled in config (HIGH_TRAFFIC_TUNE=off)."
+        return 0
+    fi
+
+    modprobe tcp_bbr 2>/dev/null || true
+    local avail_cc="" use_bbr=0
+    avail_cc="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
+    if [[ " ${avail_cc} " == *" bbr "* ]]; then
+        use_bbr=1
+    fi
+
+    mkdir -p /etc/sysctl.d /etc/security/limits.d
+    {
+        echo "# Managed by Odin Tunnel v${APP_VERSION} -- High-Traffic DSR Tuning"
+        if (( use_bbr == 1 )); then
+            echo "net.core.default_qdisc = fq"
+            echo "net.ipv4.tcp_congestion_control = bbr"
+        fi
+        echo "net.core.rmem_max = 67108864"
+        echo "net.core.wmem_max = 67108864"
+        echo "net.core.rmem_default = 524288"
+        echo "net.core.wmem_default = 524288"
+        echo "net.core.optmem_max = 65536"
+        echo "net.core.netdev_max_backlog = 65536"
+        echo "net.core.netdev_budget = 600"
+        echo "net.core.netdev_budget_usecs = 8000"
+        echo "net.core.somaxconn = 32768"
+        echo "net.ipv4.tcp_max_syn_backlog = 32768"
+        echo "net.ipv4.tcp_rmem = 4096 131072 67108864"
+        echo "net.ipv4.tcp_wmem = 4096 65536 67108864"
+        echo "net.ipv4.udp_rmem_min = 32768"
+        echo "net.ipv4.udp_wmem_min = 32768"
+        echo "net.ipv4.tcp_notsent_lowat = 16384"
+        echo "net.ipv4.tcp_mtu_probing = 1"
+        echo "net.ipv4.tcp_fastopen = 3"
+        echo "net.ipv4.tcp_slow_start_after_idle = 0"
+        echo "net.ipv4.tcp_tw_reuse = 1"
+        echo "net.ipv4.tcp_fin_timeout = 15"
+        echo "net.ipv4.tcp_max_tw_buckets = 2000000"
+        echo "net.ipv4.tcp_max_orphans = 262144"
+        echo "net.ipv4.ip_local_port_range = 10000 65535"
+        echo "net.ipv4.tcp_syncookies = 1"
+        if [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+            echo "net.netfilter.nf_conntrack_max = 1048576"
+        fi
+        if [[ -e /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established ]]; then
+            echo "net.netfilter.nf_conntrack_tcp_timeout_established = 7200"
+        fi
+        if [[ -e /proc/sys/net/netfilter/nf_conntrack_udp_timeout ]]; then
+            echo "net.netfilter.nf_conntrack_udp_timeout = 30"
+        fi
+    } > "$TUNE_SYSCTL_FILE"
+
+    sysctl -p "$TUNE_SYSCTL_FILE" >/dev/null 2>&1 || true
+
+    cat > "$LIMITS_FILE" <<EOF
+# Managed by Odin Tunnel v${APP_VERSION} -- High-Concurrency File Descriptors
+* soft nofile 1048576
+* hard nofile 1048576
+root soft nofile 1048576
+root hard nofile 1048576
+EOF
+
+    if [[ -n "$dev" ]]; then
+        ip link set dev "$dev" txqueuelen 10000 2>/dev/null || true
+        enable_nic_rps "$dev"
+    fi
+    local tdev
+    for tdev in "$AWG_IF" "$WG_IF" "tunl0"; do
+        if ip link show dev "$tdev" >/dev/null 2>&1; then
+            ip link set dev "$tdev" txqueuelen 5000 2>/dev/null || true
+        fi
+    done
+
+    if [[ "$role_hint" == "foreign" && "${DISABLE_OFFLOAD:-on}" == "on" && -n "$dev" ]]; then
+        if ! command -v ethtool >/dev/null 2>&1; then
+            install_pkgs_optional ethtool
+        fi
+        if command -v ethtool >/dev/null 2>&1; then
+            ethtool -K "$dev" tx off gso off tso off >/dev/null 2>&1 || true
+        fi
+    fi
+
+    log "High-traffic DSR tuning applied (role=${role_hint}, BBR=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?), dev=${dev:-?})."
+}
+
+performance_tuning_menu() {
+    while true; do
+        load_config 2>/dev/null || true
+        local dev="${IFACE:-$(detect_iface)}"
+        local cur_cc cur_qdisc cur_rmem
+        cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')"
+        cur_qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '?')"
+        cur_rmem="$(sysctl -n net.core.rmem_max 2>/dev/null || echo '?')"
+
+        printf '\n%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
+        printf '%s|         HIGH-TRAFFIC PERFORMANCE & MSS OPTIMIZATION          |%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+        printf '%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
+        printf '  Active TCP CC / qdisc : %s / %s\n' "$cur_cc" "$cur_qdisc"
+        printf '  Socket Buffer Max     : %s bytes\n' "$cur_rmem"
+        printf '  Configured MSS        : %s (recommended: 1200)\n' "${MSS:-1200}"
+        printf '  Auto High-Traffic Tune: %s | Foreign Offload Disable: %s\n' "${HIGH_TRAFFIC_TUNE:-on}" "${DISABLE_OFFLOAD:-on}"
+        printf '\n'
+        printf '  1) Apply High-Traffic Optimizations Now (BBR + 64MB Buffers + RPS + Offload)\n'
+        printf '  2) Change Tunnel TCP MSS (e.g. 1200) & Re-Apply Immediately\n'
+        printf '  3) Toggle Foreign NIC Offload Disable (tx/gso/tso off) [%s]\n' "${DISABLE_OFFLOAD:-on}"
+        printf '  4) Verify Rule 0 Removal Now (Fix local routing loop)\n'
+        printf '  5) Show Current NIC Offload & Kernel Tuning Status\n'
+        printf '  0) Back to Main Menu\n'
+        local choice
+        read -r -p "Choose [0-5]: " choice
+        case "$choice" in
+            1)
+                HIGH_TRAFFIC_TUNE="on"
+                if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                apply_high_traffic_tuning "${ROLE:-generic}"
+                pause_key
+                ;;
+            2)
+                if ! load_config 2>/dev/null; then
+                    err "No saved configuration found. Run Option 1 or 2 first."
+                    pause_key
+                    continue
+                fi
+                local new_mss
+                read -r -p "Enter new TCP MSS (536-1460) [1200]: " new_mss
+                new_mss="${new_mss:-1200}"
+                if [[ "$new_mss" =~ ^[0-9]+$ ]] && (( new_mss >= 536 && new_mss <= 1460 )); then
+                    MSS="$new_mss"
+                    save_config
+                    if [[ "$ROLE" == "foreign" ]]; then
+                        apply_foreign
+                    else
+                        log "MSS=${MSS} saved on Iran config (future ODIN1 tokens will include MSS=${MSS})."
+                    fi
+                else
+                    err "Invalid MSS value."
+                fi
+                pause_key
+                ;;
+            3)
+                if [[ "${DISABLE_OFFLOAD:-on}" == "on" ]]; then
+                    DISABLE_OFFLOAD="off"
+                    if [[ -n "$dev" ]] && command -v ethtool >/dev/null 2>&1; then
+                        ethtool -K "$dev" tx on gso on tso on >/dev/null 2>&1 || true
+                    fi
+                else
+                    DISABLE_OFFLOAD="on"
+                    if [[ -n "$dev" ]] && command -v ethtool >/dev/null 2>&1; then
+                        ethtool -K "$dev" tx off gso off tso off >/dev/null 2>&1 || true
+                    fi
+                fi
+                if [[ -f "$CONF_FILE" ]]; then save_config; fi
+                log "Foreign NIC offload disable set to: ${DISABLE_OFFLOAD}"
+                pause_key
+                ;;
+            4)
+                ensure_local_rule_at_1000
+                ip -4 rule show | head -n 6
+                pause_key
+                ;;
+            5)
+                printf '\n--- sysctl High-Traffic Values ---\n'
+                sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max net.core.netdev_max_backlog net.ipv4.tcp_mtu_probing 2>/dev/null || true
+                printf '\n--- NIC Offload (%s) ---\n' "${dev:-?}"
+                check_offload_status "$dev"
+                printf '\n--- Policy Rules ---\n'
+                ip -4 rule show | head -n 8
+                pause_key
+                ;;
+            0) return ;;
+            *) err "Invalid selection." ;;
+        esac
+    done
+}
+
+install_persistence() {
+    self_install_cli 1
+
     if [[ -x "$INSTALL_BIN" ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        local old_unit
+        for old_unit in odin-offload-off.service odin-fix-rule0.service; do
+            if [[ -f "/etc/systemd/system/${old_unit}" ]]; then
+                systemctl disable --now "$old_unit" >/dev/null 2>&1 || true
+                rm -f "/etc/systemd/system/${old_unit}"
+            fi
+        done
+
         cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=Odin Tunnel (DSR Asymmetric L3 Multi-Mode)
+Description=Odin Tunnel (DSR Asymmetric L3 Multi-Mode + High-Traffic Tuning)
 After=network-online.target
 Wants=network-online.target
 
@@ -2132,9 +2399,9 @@ WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
         systemctl enable odin-tunnel.service >/dev/null 2>&1 || true
-        log "Systemd persistence enabled: odin-tunnel.service"
+        log "Systemd persistence enabled: odin-tunnel.service (CLI: odin-tunnel)"
     elif [[ ! -x "$INSTALL_BIN" ]]; then
-        warn "Running via process substitution; save odin-tunnel.sh to disk for reboot persistence."
+        warn "Running via process substitution; save script to ${INSTALL_BIN} for reboot persistence & odin-tunnel command."
     else
         warn "systemd not detected; rules are active now but will not persist after reboot."
     fi
@@ -3256,7 +3523,7 @@ token_test_foreign() {
     clean_ipt_by_tag "$TEST_COMMENT"
     open_test_port_rules_foreign
 
-    printf '\nRunning Odin Tunnel v3.2.1 realistic pre-flight diagnostics...\n\n'
+    printf '\nRunning Odin Tunnel v3.3.0 realistic pre-flight diagnostics...\n\n'
 
     python3 - "$APP_VERSION" "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_SPORT_PROBE" "$T_P_GUE" "$T_WG_PAIRS" "$T_AWG_PAIRS" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" "$loc_rule0" "$loc_offload" <<'PYEOF' || true
 import json
@@ -4127,15 +4394,15 @@ try:
     working_recs = []
     if best_awg:
         kind_s = "asym" if best_awg["ir_p"] != best_awg["kh_p"] else "sym"
-        working_recs.append(("AmneziaWG DSR (Mode 4)", f"IR:{best_awg['ir_p']} <-> KH:{best_awg['kh_p']} ({kind_s})", "1280", best_awg["avg_ms"]))
+        working_recs.append(("AmneziaWG DSR (Mode 4)", f"IR:{best_awg['ir_p']} <-> KH:{best_awg['kh_p']} ({kind_s})", "1200", best_awg["avg_ms"]))
     if best_gue:
-        working_recs.append(("Standard GUE (Mode 1)", f"UDP {best_gue[3]}", "1360", best_gue[4]))
+        working_recs.append(("Standard GUE (Mode 1)", f"UDP {best_gue[3]}", "1340", best_gue[4]))
     if best_wg:
         kind_s = "asym" if best_wg["ir_p"] != best_wg["kh_p"] else "sym"
-        working_recs.append(("WireGuard DSR (Mode 3)", f"IR:{best_wg['ir_p']} <-> KH:{best_wg['kh_p']} ({kind_s})", "1300", best_wg["avg_ms"]))
+        working_recs.append(("WireGuard DSR (Mode 3)", f"IR:{best_wg['ir_p']} <-> KH:{best_wg['kh_p']} ({kind_s})", "1200", best_wg["avg_ms"]))
     if best_tcp:
         lbl = "Advanced GUE / udp2raw (Mode 2)" + ("" if best_tcp[5] else " [WARN: 2KB bulk failed]")
-        working_recs.append((lbl, f"TCP {best_tcp[3]}", "1280", best_tcp[4]))
+        working_recs.append((lbl, f"TCP {best_tcp[3]}", "1200", best_tcp[4]))
 
     if hard_blockers:
         lines.append("    [FAIL] PRE-FLIGHT FOUND HARD BLOCKER(S):")
@@ -4962,14 +5229,19 @@ uninstall_all() {
     fi
     restore_sysctl_backup
 
+    local dev="${IFACE:-$(detect_iface)}"
+    if [[ -n "$dev" ]] && command -v ethtool >/dev/null 2>&1; then
+        ethtool -K "$dev" tx on gso on tso on >/dev/null 2>&1 || true
+    fi
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        systemctl disable --now odin-tunnel.service >/dev/null 2>&1 || true
-        rm -f "$SERVICE_FILE" "$UDP2RAW_SERVICE"
+        systemctl disable --now odin-tunnel.service odin-offload-off.service odin-fix-rule0.service >/dev/null 2>&1 || true
+        rm -f "$SERVICE_FILE" "$UDP2RAW_SERVICE" /etc/systemd/system/odin-offload-off.service /etc/systemd/system/odin-fix-rule0.service
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
-    rm -f "$CONF_FILE" "$INSTALL_BIN" "$WG_CONF" "$AWG_CONF"
+    rm -f "$CONF_FILE" "$INSTALL_BIN" "$CLI_LINK_1" "$CLI_LINK_2" "$TUNE_SYSCTL_FILE" "$LIMITS_FILE" "$WG_CONF" "$AWG_CONF"
     rmdir "$STATE_DIR" 2>/dev/null || true
-    log "Odin Tunnel completely uninstalled and sysctl values restored."
+    sysctl --system >/dev/null 2>&1 || true
+    log "Odin Tunnel completely uninstalled, CLI links removed, and defaults restored."
 }
 
 print_banner() {
@@ -4997,16 +5269,17 @@ main_menu() {
         printf '   3) Show Foreign Setup Token (ODIN1:...)\n'
         printf '   4) Add / Change Inbound Ports\n'
         printf '   5) Testing & Diagnostics (Pre-Flight v3 / DSR Canary / Audit)\n'
-        printf '   6) Fallback Proxy Settings & Connectivity Test\n'
-        printf '   7) Show Detailed Status & Counters\n'
-        printf '   8) Restart Tunnel Service\n'
-        printf '   9) Stop Tunnel (Temporary)\n'
-        printf '  10) Uninstall Completely & Restore Defaults\n'
+        printf '   6) High-Traffic Performance & MSS Optimization (BBR/Buffers/Offload)\n'
+        printf '   7) Fallback Proxy Settings & Connectivity Test\n'
+        printf '   8) Show Detailed Status & Counters\n'
+        printf '   9) Restart Tunnel Service\n'
+        printf '  10) Stop Tunnel (Temporary)\n'
+        printf '  11) Uninstall Completely & Restore Defaults\n'
         printf '   0) Exit\n'
         printf '%s================================================================%s\n' "$C_CYAN" "$C_RESET"
 
         local choice
-        read -r -p "Choose an option [0-10]: " choice
+        read -r -p "Choose an option [0-11]: " choice
         case "$choice" in
             1) wizard_iran ;;
             2) wizard_foreign ;;
@@ -5020,9 +5293,10 @@ main_menu() {
                 ;;
             4) change_ports_wizard ;;
             5) testing_menu ;;
-            6) proxy_settings_menu ;;
-            7) show_detailed_status; pause_key ;;
-            8)
+            6) performance_tuning_menu ;;
+            7) proxy_settings_menu ;;
+            8) show_detailed_status; pause_key ;;
+            9)
                 if load_config 2>/dev/null; then
                     if [[ "$ROLE" == "iran" ]]; then apply_iran; else apply_foreign; fi
                 else
@@ -5030,13 +5304,13 @@ main_menu() {
                 fi
                 pause_key
                 ;;
-            9)
+            10)
                 load_config 2>/dev/null || true
                 teardown_runtime
                 log "Odin Tunnel stopped temporarily."
                 pause_key
                 ;;
-            10)
+            11)
                 read -r -p "Are you sure you want to uninstall Odin Tunnel completely? [y/N]: " ans
                 if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
                     uninstall_all
@@ -5054,12 +5328,15 @@ usage() {
 ${APP_NAME} v${APP_VERSION}
 
 Usage:
-  sudo bash $0              Open interactive setup & testing menu
-  sudo bash $0 apply        Apply saved configuration (used by systemd)
-  sudo bash $0 stop         Stop active runtime rules
-  sudo bash $0 status       Show detailed status and counters
-  sudo bash $0 proxy-test   Test direct vs fallback proxy connectivity
-  sudo bash $0 uninstall    Remove all rules, configs, and systemd services
+  sudo odin-tunnel              Open interactive setup & testing menu
+  sudo odin-tunnel install      Self-install to /usr/local/sbin & create CLI links
+  sudo odin-tunnel apply        Apply saved configuration + high-traffic tuning
+  sudo odin-tunnel tune         Apply high-traffic kernel/NIC tuning only
+  sudo odin-tunnel fix-rule0    Verify removal of priority-0 local lookup rule
+  sudo odin-tunnel stop         Stop active runtime rules
+  sudo odin-tunnel status       Show detailed status and counters
+  sudo odin-tunnel proxy-test   Test direct vs fallback proxy connectivity
+  sudo odin-tunnel uninstall    Remove all rules, configs, CLI links & services
 
 Environment Overrides:
   ODIN_PROXY="http://user:pass@host:port"   Override fallback proxy URL
@@ -5074,12 +5351,19 @@ main() {
             usage
             exit 0
             ;;
+        install)
+            require_root
+            self_install_cli 0
+            log "Ready! Run: sudo odin-tunnel"
+            ;;
         menu)
             require_root
+            self_install_cli 0
             main_menu
             ;;
         apply)
             require_root
+            self_install_cli 1
             load_config || die "Config file not found: ${CONF_FILE}"
             if [[ "$ROLE" == "iran" ]]; then
                 apply_iran
@@ -5088,6 +5372,17 @@ main() {
             else
                 die "Invalid ROLE in ${CONF_FILE}: ${ROLE}"
             fi
+            ;;
+        tune)
+            require_root
+            self_install_cli 1
+            load_config 2>/dev/null || true
+            HIGH_TRAFFIC_TUNE="on"
+            apply_high_traffic_tuning "${ROLE:-generic}"
+            ;;
+        fix-rule0)
+            require_root
+            ensure_local_rule_at_1000
             ;;
         stop)
             require_root
