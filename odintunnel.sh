@@ -22,7 +22,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.1.0"
+APP_VERSION="3.1.1"
 
 CONF_FILE="/etc/odin-tunnel.conf"
 STATE_DIR="/var/lib/odin-tunnel"
@@ -205,9 +205,9 @@ pick_free_tcp_port() {
 
 detect_iface() {
     local dev=""
-    dev="$(ip -4 route show default 2>/dev/null | awk '/default/ {for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
+    dev="$(ip -4 route show default 2>/dev/null | sed -n '/^default /s/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
     if [[ -z "$dev" ]]; then
-        dev="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
+        dev="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)"
     fi
     printf '%s' "$dev"
 }
@@ -216,10 +216,10 @@ detect_gateway() {
     local dev="${1:-}"
     local gw=""
     if [[ -n "$dev" ]]; then
-        gw="$(ip -4 route show default dev "$dev" 2>/dev/null | awk '/default/ {for (i=1; i<=NF; i++) if ($i=="via") {print $(i+1); exit}}')"
+        gw="$(ip -4 route show default dev "$dev" 2>/dev/null | sed -n '/^default /s/.* via \([^ ]*\).*/\1/p' | head -n 1)"
     fi
     if [[ -z "$gw" ]]; then
-        gw="$(ip -4 route show default 2>/dev/null | awk '/default/ {for (i=1; i<=NF; i++) if ($i=="via") {print $(i+1); exit}}')"
+        gw="$(ip -4 route show default 2>/dev/null | sed -n '/^default /s/.* via \([^ ]*\).*/\1/p' | head -n 1)"
     fi
     printf '%s' "$gw"
 }
@@ -1025,10 +1025,10 @@ patch_and_rebuild_amneziawg_dkms() {
 
     # Attempt 2: inspect make.log for missing compiler (gcc-XX) or timer_delete errors
     if [[ -f "$make_log" ]]; then
-        if grep -qE "implicit declaration of function ['‘]timer_delete['’]|undeclared.*timer_delete\b" "$make_log"; then
+        if grep -qE "(implicit declaration of function|undeclared).*timer_delete([^_a-zA-Z0-9]|$)" "$make_log"; then
             need_td="1"
         fi
-        if grep -qE "implicit declaration of function ['‘]timer_delete_sync['’]|undeclared.*timer_delete_sync\b" "$make_log"; then
+        if grep -qE "(implicit declaration of function|undeclared).*timer_delete_sync([^_a-zA-Z0-9]|$)" "$make_log"; then
             need_tds="1"
         fi
 
@@ -3499,7 +3499,7 @@ test_spoofing_manual() {
             printf '\n--- Spoof Receiver Summary ---\n'
             if [[ -s "$capfile" ]]; then
                 local srcs
-                srcs="$(awk '{for(i=1;i<=NF;i++) if($i=="IP") {print $(i+1)}}' "$capfile" | sed 's/\.[0-9]*$//' | sort -u)"
+                srcs="$(sed -n 's/.* IP \([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\).*/\1/p' "$capfile" | sort -u)"
                 printf '%s[PASS]%s Received SYN / SYN-ACK packets from source IP(s):\n' "$C_GREEN" "$C_RESET"
                 printf '%s\n' "$srcs"
             else
