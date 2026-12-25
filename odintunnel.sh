@@ -22,7 +22,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.1.1"
+APP_VERSION="3.1.2"
 
 CONF_FILE="/etc/odin-tunnel.conf"
 STATE_DIR="/var/lib/odin-tunnel"
@@ -3056,13 +3056,13 @@ try:
     seq_counter = 1
     ip_id_counter = 1000
     def next_seq():
-        nonlocal seq_counter
+        global seq_counter
         val = seq_prefix | (seq_counter & 0xFFFF)
         seq_counter += 1
         return val
 
     def send_tcp_batch(group_name, src_ip, dst_port, count, syn_ack=False, fixed_sport=None, spacing=0.42):
-        nonlocal ip_id_counter
+        global ip_id_counter
         expected = []
         if raw_sock is None:
             return expected
@@ -3082,7 +3082,7 @@ try:
         return expected
 
     def send_udp_batch(group_name, src_ip, dst_port, count, payload_len, spacing=0.38):
-        nonlocal ip_id_counter
+        global ip_id_counter
         expected = []
         if raw_sock is None:
             return expected
