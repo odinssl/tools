@@ -11,10 +11,12 @@ set -euo pipefail
 #   4. AmneziaWG DSR      (Obfuscated anti-DPI WireGuard with policy-routed DSR)
 #
 # Features:
-#   - One-token setup (ODIN1:) from Iran Director to Foreign Exit
-#   - Multi-port, multi-vector automated diagnostics (ODINT2:, backward-compatible
-#     with ODINT1:/DSRT1:): non-spoofed control probes, TCP SYN / SYN-ACK / ECMP /
-#     UDP spoofing, optional cross-DC Iran-source testing, parallel tunnel probes
+#   - One-token setup (ODIN1:) with symmetric OR asymmetric tunnel ports
+#   - Realistic Pre-Flight diagnostics (ODINT3:, backward-compatible with ODINT2/1):
+#     control SYN/SYN-ACK/UDP, real-option SYN-ACK on actual Xray sport, large
+#     1200B PSH+ACK, ECMP, exact symmetric vs asymmetric bound-socket WG/AWG
+#     handshake bursts + sustained data, local trap audit (pref 0, offload, x-ui)
+#   - Live End-to-End DSR Canary HTTP proof (real kernel TCP + MSS + bandwidth split)
 #   - Automated AmneziaWG DKMS compatibility patching (Linux < 6.2 timer_delete /
 #     timer_delete_sync, missing gcc-XX detection, dpkg recovery)
 #   - Automatic direct-to-proxy fallback for apt, Launchpad PPA, GPG & downloads
@@ -22,7 +24,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.1.2"
+APP_VERSION="3.2.0"
 
 CONF_FILE="/etc/odin-tunnel.conf"
 STATE_DIR="/var/lib/odin-tunnel"
@@ -55,14 +57,17 @@ TABLE_KH_OUT="200"
 TABLE_IR_FWD="201"
 IPT_COMMENT="odin-tun"
 TEST_COMMENT="odin-autotest"
+CANARY_COMMENT="odin-canary"
 
 # Default multi-port diagnostic candidates
 DEFAULT_TEST_CTRL_PORT="4449"
-DEFAULT_TEST_SPOOF_PORTS="19444,4444,24444,34444"
+DEFAULT_TEST_SPOOF_PORTS="19444,24444,34444,4444"
+DEFAULT_TEST_SPORT_PROBE="45454,8443"
 DEFAULT_TEST_GUE_PORTS="5555,15555,25555,4500"
-DEFAULT_TEST_WG_PORTS="51820,51830,31820"
-DEFAULT_TEST_AWG_PORTS="51821,51831,31821"
+DEFAULT_TEST_WG_PAIRS="51820:51820,31820:31820,44550:51820,44551:31820"
+DEFAULT_TEST_AWG_PAIRS="51821:51821,31821:31821,44555:51821,44556:31821,44557:4500"
 DEFAULT_TEST_TCP_PORTS="4433,8448,24433,34433"
+DEFAULT_CANARY_PORT="18443"
 
 # Runtime configuration variables
 ROLE=""
@@ -72,6 +77,8 @@ KH_IP=""
 PORTS="45454"
 PROTO="both"
 TUN_PORT="5555"
+IR_TUN_PORT=""
+KH_TUN_PORT=""
 RAW_PORT="4433"
 RAW_KEY=""
 MSS="1360"
@@ -95,21 +102,28 @@ AWG_H3=""
 AWG_H4=""
 
 # Automated test token runtime variables
+T_VER="3"
 T_IR_IP=""
 T_CTRL_PORT="$DEFAULT_TEST_CTRL_PORT"
 T_SPOOF_PORTS="$DEFAULT_TEST_SPOOF_PORTS"
+T_SPORT_PROBE="$DEFAULT_TEST_SPORT_PROBE"
 T_P_GUE="$DEFAULT_TEST_GUE_PORTS"
-T_P_WG="$DEFAULT_TEST_WG_PORTS"
-T_P_AWG="$DEFAULT_TEST_AWG_PORTS"
+T_P_WG=""
+T_P_AWG=""
+T_WG_PAIRS="$DEFAULT_TEST_WG_PAIRS"
+T_AWG_PAIRS="$DEFAULT_TEST_AWG_PAIRS"
 T_P_TCP="$DEFAULT_TEST_TCP_PORTS"
 T_EXTRA_IPS=""
 T_SECRET=""
 
-# Cleanup guards for test traps
+# Cleanup guards for test/canary traps
 _ODIN_IR_TEST_CLEANED=0
 _ODIN_KH_TEST_CLEANED=0
 _ODIN_KH_RESTORE_VIP=0
 _ODIN_KH_RESTORE_IP=""
+_ODIN_CANARY_CLEANED=0
+_ODIN_CANARY_IPVS_PORT=""
+_ODIN_CANARY_IR_IP=""
 
 # Colors (disabled automatically if stdout is not a TTY)
 if [[ -t 1 ]]; then
@@ -180,6 +194,61 @@ valid_ports_list() {
         valid_port "$p" || return 1
     done
     return 0
+}
+
+valid_port_pairs_list() {
+    local raw="${1// /}"
+    [[ -n "$raw" ]] || return 1
+    local -a plist=()
+    IFS=',' read -r -a plist <<< "$raw"
+    local item p1 p2
+    for item in "${plist[@]}"; do
+        [[ "$item" == *:* ]] || return 1
+        p1="${item%%:*}"
+        p2="${item#*:}"
+        [[ "$p2" != *:* ]] || return 1
+        valid_port "$p1" || return 1
+        valid_port "$p2" || return 1
+    done
+    return 0
+}
+
+normalize_tun_ports() {
+    if [[ -z "${IR_TUN_PORT:-}" ]]; then
+        IR_TUN_PORT="${TUN_PORT:-5555}"
+    fi
+    if [[ -z "${KH_TUN_PORT:-}" ]]; then
+        KH_TUN_PORT="${TUN_PORT:-5555}"
+    fi
+    if [[ -z "${TUN_PORT:-}" ]]; then
+        TUN_PORT="$KH_TUN_PORT"
+    fi
+}
+
+default_ir_tun_port_for_mode() {
+    case "$1" in
+        gue|gue_udp2raw) echo "5555" ;;
+        wireguard)       echo "44550" ;;
+        amneziawg)       echo "44555" ;;
+        *)               echo "5555" ;;
+    esac
+}
+
+default_kh_tun_port_for_mode() {
+    case "$1" in
+        gue|gue_udp2raw) echo "5555" ;;
+        wireguard)       echo "31820" ;;
+        amneziawg)       echo "31821" ;;
+        *)               echo "5555" ;;
+    esac
+}
+
+check_offload_status() {
+    local dev="${1:-$(detect_iface)}"
+    [[ -n "$dev" ]] || return 0
+    if command -v ethtool >/dev/null 2>&1; then
+        ethtool -k "$dev" 2>/dev/null | grep -E '^(tx-checksumming|tcp-segmentation-offload|generic-segmentation-offload):' || true
+    fi
 }
 
 port_is_listening_tcp() {
@@ -1232,6 +1301,8 @@ KH_IP="${KH_IP}"
 PORTS="${PORTS}"
 PROTO="${PROTO}"
 TUN_PORT="${TUN_PORT}"
+IR_TUN_PORT="${IR_TUN_PORT}"
+KH_TUN_PORT="${KH_TUN_PORT}"
 RAW_PORT="${RAW_PORT}"
 RAW_KEY="${RAW_KEY}"
 MSS="${MSS}"
@@ -1262,10 +1333,12 @@ load_config() {
     source "$CONF_FILE"
     FALLBACK_PROXY="${ODIN_PROXY:-${FALLBACK_PROXY:-$DEFAULT_FALLBACK_PROXY}}"
     PROXY_MODE="${ODIN_PROXY_MODE:-${PROXY_MODE:-$DEFAULT_PROXY_MODE}}"
+    normalize_tun_ports
     return 0
 }
 
 encode_setup_token() {
+    normalize_tun_ports
     local payload
     payload=$(cat <<EOF
 MODE=${MODE}
@@ -1273,7 +1346,9 @@ IR_IP=${IR_IP}
 KH_IP=${KH_IP}
 PORTS=${PORTS}
 PROTO=${PROTO}
-TUN_PORT=${TUN_PORT}
+TUN_PORT=${KH_TUN_PORT}
+IR_TUN_PORT=${IR_TUN_PORT}
+KH_TUN_PORT=${KH_TUN_PORT}
 RAW_PORT=${RAW_PORT}
 RAW_KEY=${RAW_KEY}
 MSS=${MSS}
@@ -1310,19 +1385,23 @@ decode_setup_token() {
     local decoded
     decoded="$(printf '%s' "$b64" | base64 -d 2>/dev/null)" || return 1
 
+    IR_TUN_PORT=""
+    KH_TUN_PORT=""
     local line k v
     while IFS= read -r line; do
         [[ -n "$line" && "$line" == *=* ]] || continue
         k="${line%%=*}"
         v="${line#*=}"
         case "$k" in
-            MODE)     MODE="$v" ;;
-            IR_IP)    IR_IP="$v" ;;
-            KH_IP)    KH_IP="$v" ;;
-            PORTS)    PORTS="$v" ;;
-            PROTO)    PROTO="$v" ;;
-            TUN_PORT) TUN_PORT="$v" ;;
-            RAW_PORT) RAW_PORT="$v" ;;
+            MODE)        MODE="$v" ;;
+            IR_IP)       IR_IP="$v" ;;
+            KH_IP)       KH_IP="$v" ;;
+            PORTS)       PORTS="$v" ;;
+            PROTO)       PROTO="$v" ;;
+            TUN_PORT)    TUN_PORT="$v" ;;
+            IR_TUN_PORT) IR_TUN_PORT="$v" ;;
+            KH_TUN_PORT) KH_TUN_PORT="$v" ;;
+            RAW_PORT)    RAW_PORT="$v" ;;
             RAW_KEY)  RAW_KEY="$v" ;;
             MSS)      MSS="$v" ;;
             IR_PUB)   IR_PUB="$v" ;;
@@ -1346,6 +1425,9 @@ decode_setup_token() {
     valid_ipv4 "$IR_IP" || return 1
     valid_ipv4 "$KH_IP" || return 1
     valid_ports_list "$PORTS" || return 1
+    normalize_tun_ports
+    valid_port "$IR_TUN_PORT" || return 1
+    valid_port "$KH_TUN_PORT" || return 1
     return 0
 }
 
@@ -1355,15 +1437,28 @@ encode_test_token() {
 IR_IP=${T_IR_IP}
 CTRL_PORT=${T_CTRL_PORT}
 SPOOF_PORTS=${T_SPOOF_PORTS}
+SPORT_PROBE=${T_SPORT_PROBE}
 P_GUE=${T_P_GUE}
-P_WG=${T_P_WG}
-P_AWG=${T_P_AWG}
+WG_PAIRS=${T_WG_PAIRS}
+AWG_PAIRS=${T_AWG_PAIRS}
 P_TCP=${T_P_TCP}
 EXTRA_IPS=${T_EXTRA_IPS}
 SECRET=${T_SECRET}
 EOF
 )
-    printf 'ODINT2:%s\n' "$(printf '%s' "$payload" | base64 | tr -d '\n')"
+    printf 'ODINT3:%s\n' "$(printf '%s' "$payload" | base64 | tr -d '\n')"
+}
+
+ports_to_sym_pairs() {
+    local raw="${1// /}"
+    local -a arr=()
+    local out="" p
+    IFS=',' read -r -a arr <<< "$raw"
+    for p in "${arr[@]}"; do
+        if [[ -z "$p" ]]; then continue; fi
+        if [[ -z "$out" ]]; then out="${p}:${p}"; else out="${out},${p}:${p}"; fi
+    done
+    printf '%s' "$out"
 }
 
 decode_test_token() {
@@ -1371,20 +1466,28 @@ decode_test_token() {
     token="${token//$'\n'/}"
     token="${token//$'\r'/}"
     local b64=""
-    if [[ "$token" == ODINT2:* ]]; then
+    T_VER="3"
+    if [[ "$token" == ODINT3:* ]]; then
+        b64="${token#ODINT3:}"
+        T_VER="3"
+    elif [[ "$token" == ODINT2:* ]]; then
         b64="${token#ODINT2:}"
+        T_VER="2"
     elif [[ "$token" == ODINT1:* ]]; then
         b64="${token#ODINT1:}"
+        T_VER="1"
     elif [[ "$token" == DSRT1:* ]]; then
         b64="${token#DSRT1:}"
+        T_VER="1"
     else
         return 1
     fi
     local decoded
     decoded="$(printf '%s' "$b64" | base64 -d 2>/dev/null)" || return 1
 
-    T_IR_IP=""; T_CTRL_PORT=""; T_SPOOF_PORTS=""
-    T_P_GUE=""; T_P_WG=""; T_P_AWG=""; T_P_TCP=""; T_EXTRA_IPS=""; T_SECRET=""
+    T_IR_IP=""; T_CTRL_PORT=""; T_SPOOF_PORTS=""; T_SPORT_PROBE=""
+    T_P_GUE=""; T_P_WG=""; T_P_AWG=""; T_WG_PAIRS=""; T_AWG_PAIRS=""
+    T_P_TCP=""; T_EXTRA_IPS=""; T_SECRET=""
 
     local line k v
     while IFS= read -r line; do
@@ -1396,9 +1499,12 @@ decode_test_token() {
             CTRL_PORT)   T_CTRL_PORT="$v" ;;
             SPOOF_PORTS) T_SPOOF_PORTS="$v" ;;
             SPOOF_PORT)  if [[ -z "$T_SPOOF_PORTS" ]]; then T_SPOOF_PORTS="$v"; fi ;;
+            SPORT_PROBE) T_SPORT_PROBE="$v" ;;
             P_GUE)       T_P_GUE="$v" ;;
             P_WG)        T_P_WG="$v" ;;
             P_AWG)       T_P_AWG="$v" ;;
+            WG_PAIRS)    T_WG_PAIRS="$v" ;;
+            AWG_PAIRS)   T_AWG_PAIRS="$v" ;;
             P_TCP)       T_P_TCP="$v" ;;
             EXTRA_IPS)   T_EXTRA_IPS="$v" ;;
             SECRET)      T_SECRET="$v" ;;
@@ -1406,12 +1512,23 @@ decode_test_token() {
         esac
     done <<< "$decoded"
 
+    if [[ -z "$T_SPORT_PROBE" ]]; then T_SPORT_PROBE="$DEFAULT_TEST_SPORT_PROBE"; fi
+    if [[ -z "$T_WG_PAIRS" && -n "$T_P_WG" ]]; then T_WG_PAIRS="$(ports_to_sym_pairs "$T_P_WG")"; fi
+    if [[ -z "$T_AWG_PAIRS" && -n "$T_P_AWG" ]]; then T_AWG_PAIRS="$(ports_to_sym_pairs "$T_P_AWG")"; fi
+    if [[ -z "$T_P_WG" && -n "$T_WG_PAIRS" ]]; then
+        T_P_WG="$(printf '%s' "$T_WG_PAIRS" | tr ',' '\n' | cut -d: -f2 | sort -nu | paste -sd, -)"
+    fi
+    if [[ -z "$T_P_AWG" && -n "$T_AWG_PAIRS" ]]; then
+        T_P_AWG="$(printf '%s' "$T_AWG_PAIRS" | tr ',' '\n' | cut -d: -f2 | sort -nu | paste -sd, -)"
+    fi
+
     valid_ipv4 "$T_IR_IP" || return 1
     valid_port "$T_CTRL_PORT" || return 1
     valid_ports_list "$T_SPOOF_PORTS" || return 1
+    valid_ports_list "$T_SPORT_PROBE" || return 1
     valid_ports_list "$T_P_GUE" || return 1
-    valid_ports_list "$T_P_WG" || return 1
-    valid_ports_list "$T_P_AWG" || return 1
+    valid_port_pairs_list "$T_WG_PAIRS" || return 1
+    valid_port_pairs_list "$T_AWG_PAIRS" || return 1
     valid_ports_list "$T_P_TCP" || return 1
     valid_ipv4_list "$T_EXTRA_IPS" || return 1
     [[ -n "$T_SECRET" ]] || return 1
@@ -1463,13 +1580,27 @@ clean_ipt_comment() {
 
 ensure_local_rule_at_1000() {
     if ! ip -4 rule show | grep -qE '^1000:[[:space:]]+from all lookup local'; then
-        ip -4 rule add pref 1000 lookup local
+        ip -4 rule add pref 1000 lookup local || die "Failed to add priority 1000 local rule."
     fi
-    if ip -4 rule show | grep -qE '^1000:[[:space:]]+from all lookup local'; then
-        ip -4 rule del pref 0 lookup local 2>/dev/null || true
-    else
-        die "Failed to add priority 1000 local rule; aborting to preserve connectivity."
+    if ! ip -4 rule show | grep -qE '^1000:[[:space:]]+from all lookup local'; then
+        die "Failed to verify priority 1000 local rule; aborting to preserve connectivity."
     fi
+
+    local attempt=0 del_err=""
+    while ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; do
+        attempt=$((attempt + 1))
+        if (( attempt > 5 )); then
+            err "Rule '0: from all lookup local' is still present after removal attempts!"
+            if [[ -n "$del_err" ]]; then err "Last ip rule error: ${del_err}"; fi
+            die "Cannot enforce DSR policy routing while rule 0 stays above rule 90/100."
+        fi
+        del_err="$(ip -4 rule del pref 0 lookup local 2>&1 || true)"
+        if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+            del_err="$(ip -4 rule del priority 0 2>&1 || true)"
+        fi
+    done
+    ip -4 route flush cache 2>/dev/null || true
+    log "Verified policy routing: rule 0 removed and local lookup moved to priority 1000."
 }
 
 restore_local_rule_to_0() {
@@ -1601,12 +1732,16 @@ teardown_runtime() {
     fi
 
     if [[ "$ROLE" == "foreign" ]]; then
+        normalize_tun_ports
         if [[ -n "$IR_IP" ]] && ip addr show dev lo 2>/dev/null | grep -qw "${IR_IP}/32"; then
             ip addr del "${IR_IP}/32" dev lo 2>/dev/null || true
         fi
-        if [[ -n "$TUN_PORT" ]] && ip fou show 2>/dev/null | grep -qE "port ${TUN_PORT}([[:space:]]|$)"; then
-            ip fou del port "$TUN_PORT" 2>/dev/null || true
-        fi
+        local fp
+        for fp in "$TUN_PORT" "$KH_TUN_PORT"; do
+            if [[ -n "$fp" ]] && ip fou show 2>/dev/null | grep -qE "port ${fp}([[:space:]]|$)"; then
+                ip fou del port "$fp" 2>/dev/null || true
+            fi
+        done
     fi
 }
 
@@ -1650,13 +1785,15 @@ write_wg_or_awg_conf() {
     local peer_endpoint_ip="$6"
     local mtu="$7"
     local fwmark_line="$8"
+    local listen_port="${9:-$TUN_PORT}"
+    local endpoint_port="${10:-$TUN_PORT}"
 
     mkdir -p "$(dirname "$conf_path")"
     {
         echo "[Interface]"
         echo "PrivateKey = ${priv_key}"
         echo "Address = ${local_tun_ip}/${TUN_CIDR}"
-        echo "ListenPort = ${TUN_PORT}"
+        echo "ListenPort = ${listen_port}"
         echo "MTU = ${mtu}"
         echo "Table = off"
         if [[ -n "$fwmark_line" ]]; then
@@ -1679,7 +1816,7 @@ write_wg_or_awg_conf() {
         if [[ -n "$PSK" ]]; then
             echo "PresharedKey = ${PSK}"
         fi
-        echo "Endpoint = ${peer_endpoint_ip}:${TUN_PORT}"
+        echo "Endpoint = ${peer_endpoint_ip}:${endpoint_port}"
         echo "AllowedIPs = 0.0.0.0/0"
         echo "PersistentKeepalive = 25"
     } > "$conf_path"
@@ -1698,6 +1835,7 @@ bring_up_awg() {
 
 apply_iran() {
     install_pkgs iptables ip ss
+    normalize_tun_ports
     if [[ -z "$IFACE" ]]; then
         IFACE="$(detect_iface)"
     fi
@@ -1776,7 +1914,7 @@ apply_iran() {
                 tun_dev="$AWG_IF"; mtu="1340"; is_awg="1"; conf_path="$AWG_CONF"
             fi
 
-            write_wg_or_awg_conf "$is_awg" "$conf_path" "$IR_PRIV" "$KH_PUB" "$TUN_IR_IP" "$KH_IP" "$mtu" ""
+            write_wg_or_awg_conf "$is_awg" "$conf_path" "$IR_PRIV" "$KH_PUB" "$TUN_IR_IP" "$KH_IP" "$mtu" "" "$IR_TUN_PORT" "$KH_TUN_PORT"
 
             if [[ "$is_awg" == "0" ]]; then
                 wg-quick up "$conf_path"
@@ -1797,9 +1935,9 @@ apply_iran() {
             sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=0" >/dev/null
             sysctl -w "net.ipv4.conf.${tun_dev}.rp_filter=0" >/dev/null
 
-            iptables -I INPUT 1 -p udp -s "$KH_IP" --dport "$TUN_PORT" \
+            iptables -I INPUT 1 -p udp -s "$KH_IP" --dport "$IR_TUN_PORT" \
                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
-            iptables -I OUTPUT 1 -p udp -d "$KH_IP" --dport "$TUN_PORT" \
+            iptables -I OUTPUT 1 -p udp -d "$KH_IP" --dport "$KH_TUN_PORT" \
                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
             for port in "${plist[@]}"; do
@@ -1820,11 +1958,12 @@ apply_iran() {
             ;;
     esac
 
-    log "Odin Tunnel (Iran Director) applied: $(mode_label "$MODE") | ${IR_IP} -> ${KH_IP} | Ports: ${PORTS} (${PROTO})"
+    log "Odin Tunnel (Iran Director) applied: $(mode_label "$MODE") | ${IR_IP} -> ${KH_IP} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO})"
 }
 
 apply_foreign() {
     install_pkgs iptables ip ss
+    normalize_tun_ports
     if [[ -z "$IFACE" ]]; then
         IFACE="$(detect_iface)"
     fi
@@ -1902,15 +2041,15 @@ apply_foreign() {
                 decaps_if="$AWG_IF"; mtu="1340"; is_awg="1"; conf_path="$AWG_CONF"
             fi
 
-            setup_foreign_bypass_route "udp" "$TUN_PORT"
-            iptables -t mangle -I OUTPUT 1 -d "$IR_IP" -p udp --sport "$TUN_PORT" \
+            setup_foreign_bypass_route "udp" "$KH_TUN_PORT"
+            iptables -t mangle -I OUTPUT 1 -d "$IR_IP" -p udp --sport "$KH_TUN_PORT" \
                 -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_KH_OUT"
-            iptables -I INPUT 1 -p udp -s "$IR_IP" --dport "$TUN_PORT" \
+            iptables -I INPUT 1 -p udp -s "$IR_IP" --dport "$KH_TUN_PORT" \
                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
-            iptables -I OUTPUT 1 -p udp -d "$IR_IP" --dport "$TUN_PORT" \
+            iptables -I OUTPUT 1 -p udp -d "$IR_IP" --dport "$IR_TUN_PORT" \
                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-            write_wg_or_awg_conf "$is_awg" "$conf_path" "$KH_PRIV" "$IR_PUB" "$TUN_KH_IP" "$IR_IP" "$mtu" "$MARK_KH_OUT"
+            write_wg_or_awg_conf "$is_awg" "$conf_path" "$KH_PRIV" "$IR_PUB" "$TUN_KH_IP" "$IR_IP" "$mtu" "$MARK_KH_OUT" "$KH_TUN_PORT" "$IR_TUN_PORT"
 
             if [[ "$is_awg" == "0" ]]; then
                 wg-quick up "$conf_path"
@@ -1941,7 +2080,7 @@ apply_foreign() {
     iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --tcp-flags SYN,RST SYN \
         -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
 
-    log "Odin Tunnel (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
+    log "Odin Tunnel (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
     check_foreign_listeners
 }
 
@@ -1953,6 +2092,9 @@ check_foreign_listeners() {
         lines="$(ss -tulnp 2>/dev/null | grep -E ":${port}[[:space:]]" || true)"
         if [[ -z "$lines" ]]; then
             warn "No service listening on port ${port} yet. Ensure your 3x-ui/Xray inbound listens on 0.0.0.0:${port} (or ::)."
+        elif echo "$lines" | grep -q '"x-ui"' && ! echo "$lines" | grep -qi 'xray'; then
+            warn "Port ${port} is owned by 'x-ui' web panel (NOT Xray inbound)! Remove panel ports via Option 4 to avoid breaking panel access."
+            printf '%s\n' "$lines"
         elif echo "$lines" | grep -qE "127\.0\.0\.1:${port}|${KH_IP}:${port}"; then
             if ! echo "$lines" | grep -qE "(0\.0\.0\.0|\*|\[::\]):${port}"; then
                 warn "Port ${port} is bound to a specific IP instead of 0.0.0.0/::. Set Listen empty or 0.0.0.0 in 3x-ui."
@@ -2087,17 +2229,44 @@ wizard_iran() {
     PROTO="$old_proto"
     prompt_ports_and_proto
 
-    local def_tport input
-    def_tport="$(default_tun_port_for_mode "$MODE")"
-    while true; do
-        read -r -p "Tunnel UDP port [${def_tport}]: " input
-        input="${input:-$def_tport}"
-        if valid_port "$input"; then
-            TUN_PORT="$input"
-            break
-        fi
-        err "Invalid port."
-    done
+    local def_ir_tp def_kh_tp input
+    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" ]]; then
+        def_ir_tp="$(default_ir_tun_port_for_mode "$MODE")"
+        def_kh_tp="$(default_kh_tun_port_for_mode "$MODE")"
+        printf '%sTip:%s Asymmetric tunnel ports (Iran != Foreign) avoid stateful sport==dport UDP drops.\n' "$C_DIM" "$C_RESET"
+        while true; do
+            read -r -p "Iran Tunnel Listen UDP port [${def_ir_tp}]: " input
+            input="${input:-$def_ir_tp}"
+            if valid_port "$input"; then
+                IR_TUN_PORT="$input"
+                break
+            fi
+            err "Invalid port."
+        done
+        while true; do
+            read -r -p "Foreign Tunnel Listen UDP port [${def_kh_tp}]: " input
+            input="${input:-$def_kh_tp}"
+            if valid_port "$input"; then
+                KH_TUN_PORT="$input"
+                TUN_PORT="$input"
+                break
+            fi
+            err "Invalid port."
+        done
+    else
+        def_kh_tp="$(default_tun_port_for_mode "$MODE")"
+        while true; do
+            read -r -p "Tunnel UDP port [${def_kh_tp}]: " input
+            input="${input:-$def_kh_tp}"
+            if valid_port "$input"; then
+                TUN_PORT="$input"
+                IR_TUN_PORT="$input"
+                KH_TUN_PORT="$input"
+                break
+            fi
+            err "Invalid port."
+        done
+    fi
 
     if [[ "$MODE" == "gue_udp2raw" ]]; then
         while true; do
@@ -2187,7 +2356,7 @@ wizard_foreign() {
                 printf '  Iran IP:   %s\n' "$IR_IP"
                 printf '  Foreign:   %s\n' "$KH_IP"
                 printf '  Ports:     %s (%s)\n' "$PORTS" "$PROTO"
-                printf '  Tun Port:  %s | MSS: %s\n' "$TUN_PORT" "$MSS"
+                printf '  Tun Ports: Iran=%s <-> Foreign=%s | MSS: %s\n' "$IR_TUN_PORT" "$KH_TUN_PORT" "$MSS"
                 if [[ "$MODE" == "gue_udp2raw" ]]; then printf '  FakeTCP:   %s\n' "$RAW_PORT"; fi
                 break
             else
@@ -2202,10 +2371,22 @@ wizard_foreign() {
         prompt_ipv4 "Foreign Server Public IPv4 (this server)" "${auto_kh:-$KH_IP}" KH_IP
         prompt_ports_and_proto
 
-        local def_tport input
-        def_tport="$(default_tun_port_for_mode "$MODE")"
-        read -r -p "Tunnel UDP port [${def_tport}]: " input
-        TUN_PORT="${input:-$def_tport}"
+        local def_ir_tp def_kh_tp input
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" ]]; then
+            def_ir_tp="$(default_ir_tun_port_for_mode "$MODE")"
+            def_kh_tp="$(default_kh_tun_port_for_mode "$MODE")"
+            read -r -p "Iran Tunnel Listen UDP port [${def_ir_tp}]: " input
+            IR_TUN_PORT="${input:-$def_ir_tp}"
+            read -r -p "Foreign Tunnel Listen UDP port [${def_kh_tp}]: " input
+            KH_TUN_PORT="${input:-$def_kh_tp}"
+            TUN_PORT="$KH_TUN_PORT"
+        else
+            def_kh_tp="$(default_tun_port_for_mode "$MODE")"
+            read -r -p "Tunnel UDP port [${def_kh_tp}]: " input
+            TUN_PORT="${input:-$def_kh_tp}"
+            IR_TUN_PORT="$TUN_PORT"
+            KH_TUN_PORT="$TUN_PORT"
+        fi
 
         if [[ "$MODE" == "gue_udp2raw" ]]; then
             read -r -p "udp2raw External FakeTCP Port [${RAW_PORT:-4433}]: " input
@@ -2282,7 +2463,7 @@ change_ports_wizard() {
 }
 
 # ==============================================================================
-# Multi-Port, Multi-Vector Automated Diagnostics Suite (ODINT2:)
+# Realistic Pre-Flight Suite (ODINT3:) + Live End-to-End DSR Canary Proof
 # ==============================================================================
 
 cleanup_ir_test() {
@@ -2307,19 +2488,48 @@ cleanup_kh_test() {
     log "Temporary Foreign test rules cleaned up."
 }
 
+cleanup_canary() {
+    if (( _ODIN_CANARY_CLEANED == 1 )); then return 0; fi
+    _ODIN_CANARY_CLEANED=1
+    trap - INT TERM
+    clean_ipt_by_tag "$CANARY_COMMENT"
+    if [[ -n "${_ODIN_CANARY_IPVS_PORT:-}" && -n "${_ODIN_CANARY_IR_IP:-}" ]] && command -v ipvsadm >/dev/null 2>&1; then
+        ipvsadm -D -t "${_ODIN_CANARY_IR_IP}:${_ODIN_CANARY_IPVS_PORT}" 2>/dev/null || true
+    fi
+    _ODIN_CANARY_IPVS_PORT=""
+    log "Temporary Canary rules cleaned up."
+}
+
 open_test_port_rules_iran() {
     local -a plist=()
-    local p
+    local item p1 p2
     iptables -I INPUT 1 -p tcp --dport "$T_CTRL_PORT" -m comment --comment "$TEST_COMMENT" -j ACCEPT
 
-    IFS=',' read -r -a plist <<< "${T_P_GUE},${T_P_WG},${T_P_AWG}"
-    for p in "${plist[@]}"; do
-        if valid_port "$p"; then iptables -I OUTPUT 1 -p udp --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
+    IFS=',' read -r -a plist <<< "$T_P_GUE"
+    for p1 in "${plist[@]}"; do
+        if valid_port "$p1"; then
+            iptables -I OUTPUT 1 -p udp --dport "$p1" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
+    done
+
+    IFS=',' read -r -a plist <<< "${T_WG_PAIRS},${T_AWG_PAIRS}"
+    for item in "${plist[@]}"; do
+        [[ -n "$item" && "$item" == *:* ]] || continue
+        p1="${item%%:*}"
+        p2="${item#*:}"
+        if valid_port "$p1"; then
+            iptables -I INPUT 1 -p udp --dport "$p1" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
+        if valid_port "$p2"; then
+            iptables -I OUTPUT 1 -p udp --dport "$p2" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
     done
 
     IFS=',' read -r -a plist <<< "$T_P_TCP"
-    for p in "${plist[@]}"; do
-        if valid_port "$p"; then iptables -I OUTPUT 1 -p tcp --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
+    for p1 in "${plist[@]}"; do
+        if valid_port "$p1"; then
+            iptables -I OUTPUT 1 -p tcp --dport "$p1" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
     done
 
     iptables -I OUTPUT 1 -p 4 -m comment --comment "$TEST_COMMENT" -j ACCEPT
@@ -2327,22 +2537,61 @@ open_test_port_rules_iran() {
 
 open_test_port_rules_foreign() {
     local -a plist=()
-    local p
-    IFS=',' read -r -a plist <<< "${T_P_GUE},${T_P_WG},${T_P_AWG}"
-    for p in "${plist[@]}"; do
-        if valid_port "$p"; then iptables -I INPUT 1 -p udp -s "$T_IR_IP" --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
+    local item p1 p2
+
+    IFS=',' read -r -a plist <<< "$T_P_GUE"
+    for p1 in "${plist[@]}"; do
+        if valid_port "$p1"; then
+            iptables -I INPUT 1 -p udp -s "$T_IR_IP" --dport "$p1" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
+    done
+
+    IFS=',' read -r -a plist <<< "${T_WG_PAIRS},${T_AWG_PAIRS}"
+    for item in "${plist[@]}"; do
+        [[ -n "$item" && "$item" == *:* ]] || continue
+        p1="${item%%:*}"
+        p2="${item#*:}"
+        if valid_port "$p2"; then
+            iptables -I INPUT 1 -p udp -s "$T_IR_IP" --dport "$p2" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
+        if valid_port "$p1"; then
+            iptables -I OUTPUT 1 -p udp -d "$T_IR_IP" --dport "$p1" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
     done
 
     IFS=',' read -r -a plist <<< "$T_P_TCP"
-    for p in "${plist[@]}"; do
-        if valid_port "$p"; then iptables -I INPUT 1 -p tcp -s "$T_IR_IP" --dport "$p" -m comment --comment "$TEST_COMMENT" -j ACCEPT; fi
+    for p1 in "${plist[@]}"; do
+        if valid_port "$p1"; then
+            iptables -I INPUT 1 -p tcp -s "$T_IR_IP" --dport "$p1" -m comment --comment "$TEST_COMMENT" -j ACCEPT
+        fi
     done
 
     iptables -I INPUT 1 -p 4 -s "$T_IR_IP" -m comment --comment "$TEST_COMMENT" -j ACCEPT
 }
 
+build_default_sport_probe() {
+    local out="" p
+    if [[ -n "${PORTS:-}" ]]; then
+        local -a plist=()
+        IFS=',' read -r -a plist <<< "$PORTS"
+        for p in "${plist[@]}"; do
+            if [[ "$p" == "2096" ]]; then continue; fi
+            if valid_port "$p"; then
+                if [[ -z "$out" ]]; then out="$p"; elif [[ ",${out}," != *",${p},"* ]]; then out="${out},${p}"; fi
+                if (( $(printf '%s' "$out" | tr ',' '\n' | wc -l) >= 2 )); then break; fi
+            fi
+        done
+    fi
+    if [[ -z "$out" ]]; then
+        out="$DEFAULT_TEST_SPORT_PROBE"
+    elif [[ ",${out}," != *",8443,"* ]]; then
+        out="${out},8443"
+    fi
+    printf '%s' "$out"
+}
+
 token_test_iran() {
-    printf '\n%s=== AUTO TOKEN TEST v2: IRAN AGENT (GENERATES ODINT2 TOKEN) ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    printf '\n%s=== AUTO PRE-FLIGHT TEST v3: IRAN AGENT (GENERATES ODINT3 TOKEN) ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
     install_pkgs python3 tcpdump iptables ss
 
     load_config 2>/dev/null || true
@@ -2352,14 +2601,15 @@ token_test_iran() {
 
     T_CTRL_PORT="$(pick_free_tcp_port 4449 14449 24449 34449)"
     T_SPOOF_PORTS="$DEFAULT_TEST_SPOOF_PORTS"
+    T_SPORT_PROBE="$(build_default_sport_probe)"
     T_P_GUE="$DEFAULT_TEST_GUE_PORTS"
-    T_P_WG="$DEFAULT_TEST_WG_PORTS"
-    T_P_AWG="$DEFAULT_TEST_AWG_PORTS"
+    T_WG_PAIRS="$DEFAULT_TEST_WG_PAIRS"
+    T_AWG_PAIRS="$DEFAULT_TEST_AWG_PAIRS"
     T_P_TCP="$DEFAULT_TEST_TCP_PORTS"
     T_EXTRA_IPS=""
 
     local extra_inp
-    read -r -p "Optional: Other Iran IP(s) to spoof-test (comma-separated, Enter to skip): " extra_inp
+    read -r -p "Optional: Other Iran IP(s) to spoof-test (e.g. another DC server, Enter to skip): " extra_inp
     extra_inp="${extra_inp// /}"
     if [[ -n "$extra_inp" ]]; then
         if valid_ipv4_list "$extra_inp"; then
@@ -2369,25 +2619,27 @@ token_test_iran() {
         fi
     fi
 
-    printf '\nDefault multi-port test plan:\n'
-    printf '  Control TCP : %s\n' "$T_CTRL_PORT"
-    printf '  Spoof Ports : %s (TCP SYN, SYN-ACK, ECMP, UDP + non-spoofed Control)\n' "$T_SPOOF_PORTS"
-    printf '  Std GUE UDP : %s\n' "$T_P_GUE"
-    printf '  WG DSR UDP  : %s\n' "$T_P_WG"
-    printf '  AWG DSR UDP : %s\n' "$T_P_AWG"
-    printf '  AdvGUE TCP  : %s\n' "$T_P_TCP"
+    printf '\nDefault v3 pre-flight plan:\n'
+    printf '  Control TCP  : %s\n' "$T_CTRL_PORT"
+    printf '  Spoof Dst    : %s (Control SYN/SYN-ACK/UDP + Spoof matrix)\n' "$T_SPOOF_PORTS"
+    printf '  Xray sport(s): %s (tested with real-option SYN-ACK + 1200B PSH+ACK)\n' "$T_SPORT_PROBE"
+    printf '  Std GUE UDP  : %s (small + 1200B packets)\n' "$T_P_GUE"
+    printf '  WG Pairs     : %s (IR:KH, bound sockets + sustained data)\n' "$T_WG_PAIRS"
+    printf '  AWG Pairs    : %s (IR:KH, junk+init bursts + sustained data)\n' "$T_AWG_PAIRS"
+    printf '  AdvGUE TCP   : %s (handshake + 2KB echo)\n' "$T_P_TCP"
 
     local use_def
-    read -r -p "Use these ports? [Y/n]: " use_def
+    read -r -p "Use this test plan? [Y/n]: " use_def
     use_def="${use_def:-Y}"
     if [[ "${use_def,,}" != "y" && "${use_def,,}" != "yes" ]]; then
         local inp
         read -r -p "Control TCP port [${T_CTRL_PORT}]: " inp; inp="${inp:-$T_CTRL_PORT}"; if valid_port "$inp"; then T_CTRL_PORT="$inp"; fi
-        read -r -p "Spoof test port(s) [${T_SPOOF_PORTS}]: " inp; inp="${inp:-$T_SPOOF_PORTS}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_SPOOF_PORTS="$inp"; fi
+        read -r -p "Spoof destination port(s) [${T_SPOOF_PORTS}]: " inp; inp="${inp:-$T_SPOOF_PORTS}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_SPOOF_PORTS="$inp"; fi
+        read -r -p "Xray source port(s) for SYN-ACK [${T_SPORT_PROBE}]: " inp; inp="${inp:-$T_SPORT_PROBE}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_SPORT_PROBE="$inp"; fi
         read -r -p "Standard GUE UDP port(s) [${T_P_GUE}]: " inp; inp="${inp:-$T_P_GUE}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_GUE="$inp"; fi
-        read -r -p "WireGuard UDP port(s) [${T_P_WG}]: " inp; inp="${inp:-$T_P_WG}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_WG="$inp"; fi
-        read -r -p "AmneziaWG UDP port(s) [${T_P_AWG}]: " inp; inp="${inp:-$T_P_AWG}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_AWG="$inp"; fi
-        read -r -p "Advanced GUE (udp2raw) TCP port(s) [${T_P_TCP}]: " inp; inp="${inp:-$T_P_TCP}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_TCP="$inp"; fi
+        read -r -p "WG pairs IR:KH [${T_WG_PAIRS}]: " inp; inp="${inp:-$T_WG_PAIRS}"; inp="${inp// /}"; if valid_port_pairs_list "$inp"; then T_WG_PAIRS="$inp"; fi
+        read -r -p "AWG pairs IR:KH [${T_AWG_PAIRS}]: " inp; inp="${inp:-$T_AWG_PAIRS}"; inp="${inp// /}"; if valid_port_pairs_list "$inp"; then T_AWG_PAIRS="$inp"; fi
+        read -r -p "Advanced GUE TCP port(s) [${T_P_TCP}]: " inp; inp="${inp:-$T_P_TCP}"; inp="${inp// /}"; if valid_ports_list "$inp"; then T_P_TCP="$inp"; fi
     fi
 
     if port_is_listening_tcp "$T_CTRL_PORT"; then
@@ -2404,7 +2656,7 @@ token_test_iran() {
     open_test_port_rules_iran
 
     printf '\n%s================================================================%s\n' "$C_GREEN" "$C_RESET"
-    printf '%sODIN TUNNEL -- IRAN TEST AGENT v2 READY!%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
+    printf '%sODIN TUNNEL -- IRAN TEST AGENT v3 READY!%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
     printf 'On your FOREIGN server, open Testing Menu -> Option 2\n'
     printf 'and paste this one-time Test Token (waiting up to 5 minutes, Ctrl+C to cancel):\n\n'
     printf '%s%s%s\n\n' "$C_BOLD$C_YELLOW" "$test_token" "$C_RESET"
@@ -2414,6 +2666,7 @@ token_test_iran() {
 import json
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -2425,17 +2678,24 @@ ir_ip = sys.argv[1]
 ctrl_port = int(sys.argv[2])
 spoof_ports = sorted({int(x) for x in sys.argv[3].split(",") if x.strip()})
 secret = sys.argv[4]
+secret_b = secret.encode()
 
 seq_prefix = int(secret[:8], 16) & 0xFFFF0000
 if seq_prefix == 0:
     seq_prefix = 0x5A3C0000
 
 events_lock = threading.Lock()
-tcp_events = set()   # (dst_port, src_ip, flag, seq)
+tcp_events = set()   # (dst_port, src_ip, ftag, seq, tcp_len)
 udp_events = set()   # (dst_port, src_ip, sport, udp_len)
 stop_event = threading.Event()
 sniffer_ready = threading.Event()
 td_proc = None
+
+pair_lock = threading.Lock()
+pair_stop = threading.Event()
+pair_thread = None
+pair_socks = {}
+pair_rx = {}
 
 def _run_tcpdump(cmd):
     return subprocess.Popen(
@@ -2480,7 +2740,7 @@ def start_spoof_sniffer():
         sniffer_ready.set()
 
     tcp_pat = re.compile(
-        r"\bIP\s+(\d+\.\d+\.\d+\.\d+)\.(\d+)\s+>\s+(\d+\.\d+\.\d+\.\d+)\.(\d+):\s+Flags\s+\[([^\]]+)\](?:.*?\bseq\s+(\d+))?"
+        r"\bIP\s+(\d+\.\d+\.\d+\.\d+)\.(\d+)\s+>\s+(\d+\.\d+\.\d+\.\d+)\.(\d+):\s+Flags\s+\[([^\]]+)\](?:.*?\bseq\s+(\d+)(?::\d+)?)?(?:.*?\blength\s+(\d+))?"
     )
     udp_pat = re.compile(
         r"\bIP\s+(\d+\.\d+\.\d+\.\d+)\.(\d+)\s+>\s+(\d+\.\d+\.\d+\.\d+)\.(\d+):\s+UDP,\s+length\s+(\d+)",
@@ -2501,19 +2761,23 @@ def start_spoof_sniffer():
             dst_port = int(m_tcp.group(4))
             flags = m_tcp.group(5)
             seq_s = m_tcp.group(6)
+            len_s = m_tcp.group(7)
             if dst_ip != ir_ip or dst_port not in spoof_ports or not seq_s:
                 continue
             seq = int(seq_s)
             if (seq & 0xFFFF0000) != seq_prefix:
                 continue
+            tcp_len = int(len_s) if len_s is not None else 0
             if "S" in flags and "." not in flags and "R" not in flags and "F" not in flags:
                 ftag = "S"
             elif "S" in flags and "." in flags:
                 ftag = "SA"
+            elif "P" in flags and "." in flags:
+                ftag = "PA"
             else:
                 continue
             with events_lock:
-                tcp_events.add((dst_port, src_ip, ftag, seq))
+                tcp_events.add((dst_port, src_ip, ftag, seq, tcp_len))
             continue
 
         m_udp = udp_pat.search(line)
@@ -2528,7 +2792,133 @@ def start_spoof_sniffer():
             with events_lock:
                 udp_events.add((dst_port, src_ip, sport, ulen))
 
-def probe_udp(host, port, payloads, expect_prefix, secret_bytes, junk_packets=0, timeout_s=1.6):
+def close_pair_listeners_fn():
+    global pair_thread
+    pair_stop.set()
+    if pair_thread is not None:
+        pair_thread.join(timeout=1.5)
+        pair_thread = None
+    with pair_lock:
+        for s in list(pair_socks.values()):
+            try:
+                s.close()
+            except Exception:
+                pass
+        pair_socks.clear()
+
+def open_pair_listeners_fn(ir_ports):
+    global pair_thread
+    close_pair_listeners_fn()
+    pair_stop.clear()
+    bound = []
+    busy = {}
+    with pair_lock:
+        pair_rx.clear()
+        for p in sorted({int(x) for x in ir_ports}):
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("0.0.0.0", p))
+                pair_socks[p] = s
+                bound.append(p)
+            except Exception as e:
+                busy[str(p)] = str(e)
+
+    def responder_loop():
+        while not pair_stop.is_set() and not stop_event.is_set():
+            with pair_lock:
+                slist = list(pair_socks.values())
+            if not slist:
+                break
+            try:
+                r, _, _ = select.select(slist, [], [], 0.2)
+            except Exception:
+                break
+            for s in r:
+                try:
+                    data, addr = s.recvfrom(4096)
+                except Exception:
+                    continue
+                if secret_b not in data:
+                    continue
+                try:
+                    idx = data.index(secret_b)
+                    tail = data[idx + len(secret_b):]
+                    # Format: <secret>:WG_INIT:<pid>:<seq> | :AWG_INIT:<pid>:<seq> | :DATA:<pid>:<seq>
+                    if not tail.startswith(b":"):
+                        continue
+                    parts = tail.split(b":")
+                    if len(parts) < 4:
+                        continue
+                    kind = parts[1].decode("ascii", errors="ignore")
+                    pid = parts[2].decode("ascii", errors="ignore")
+                    rseq = parts[3].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                    key = f"{kind}:{pid}"
+                    with pair_lock:
+                        pair_rx[key] = pair_rx.get(key, 0) + 1
+                    if kind == "WG_INIT":
+                        hdr = f"ODIN_WG_R:{secret}:{pid}:{rseq}:".encode()
+                        resp = hdr.ljust(92, b"\x00")[:92]
+                    elif kind == "AWG_INIT":
+                        hdr = f"ODIN_AWG_R:{secret}:{pid}:{rseq}:".encode()
+                        resp = hdr.ljust(224, b"\x00")[:224]
+                    elif kind == "DATA":
+                        hdr = f"ODIN_DATA_R:{secret}:{pid}:{rseq}:".encode()
+                        resp = hdr.ljust(128, b"\x00")[:128]
+                    else:
+                        continue
+                    s.sendto(resp, addr)
+                except Exception:
+                    pass
+
+    if bound:
+        pair_thread = threading.Thread(target=responder_loop, daemon=True)
+        pair_thread.start()
+        time.sleep(0.15)
+    return bound, busy
+
+def probe_udp_gue(host, port, sec_b, timeout_s=1.4):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout_s)
+    small_ok = 0
+    large_ok = 0
+    rtts = []
+    try:
+        for i in range(3):
+            pkt = b"\x00\x04\x00\x00\x45\x00\x00\x3c" + os.urandom(12) + sec_b + f":S{i}".encode()
+            t0 = time.monotonic()
+            try:
+                s.sendto(pkt, (host, port))
+                data, _ = s.recvfrom(2048)
+                if data.startswith(b"PONG_GUE:") and sec_b in data:
+                    small_ok += 1
+                    rtts.append((time.monotonic() - t0) * 1000.0)
+            except Exception:
+                pass
+            time.sleep(0.12)
+
+        for i in range(3):
+            head = b"\x00\x04\x00\x00\x45\x00\x04\xb0" + os.urandom(12) + sec_b + f":L{i}:".encode()
+            pkt = head.ljust(1200, b"G")
+            try:
+                s.sendto(pkt, (host, port))
+                data, _ = s.recvfrom(2048)
+                if data.startswith(b"PONG_GUE_L:") and sec_b in data:
+                    large_ok += 1
+            except Exception:
+                pass
+            time.sleep(0.15)
+    finally:
+        s.close()
+    return {
+        "port": port,
+        "sent": 3,
+        "replies": small_ok,
+        "large_replies": large_ok,
+        "avg_ms": round(sum(rtts) / len(rtts), 1) if rtts else None,
+    }
+
+def probe_udp_legacy(host, port, payloads, expect_prefix, sec_b, junk_packets=0, timeout_s=1.5):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout_s)
     rtts = []
@@ -2539,26 +2929,18 @@ def probe_udp(host, port, payloads, expect_prefix, secret_bytes, junk_packets=0,
             except Exception:
                 pass
             time.sleep(0.05)
-
         for payload in payloads:
             t0 = time.monotonic()
             try:
                 s.sendto(payload, (host, port))
-                deadline = t0 + timeout_s
-                while time.monotonic() < deadline:
-                    s.settimeout(max(0.05, deadline - time.monotonic()))
-                    data, _ = s.recvfrom(2048)
-                    if data.startswith(expect_prefix) and secret_bytes in data:
-                        rtts.append((time.monotonic() - t0) * 1000.0)
-                        break
-            except socket.timeout:
-                pass
+                data, _ = s.recvfrom(2048)
+                if data.startswith(expect_prefix) and sec_b in data:
+                    rtts.append((time.monotonic() - t0) * 1000.0)
             except Exception:
                 pass
             time.sleep(0.12)
     finally:
         s.close()
-
     return {
         "port": port,
         "sent": len(payloads),
@@ -2568,18 +2950,30 @@ def probe_udp(host, port, payloads, expect_prefix, secret_bytes, junk_packets=0,
 
 def probe_tcp(host, port, secret_str, attempts=2):
     rtts = []
+    bulk_ok = False
     last_err = ""
     for _ in range(attempts):
         t0 = time.monotonic()
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(3.0)
+        s.settimeout(3.5)
         try:
             s.connect((host, port))
             s.sendall(f"PING_TCP:{secret_str}\n".encode())
-            data = s.recv(256)
+            data = s.recv(512)
             rtt = round((time.monotonic() - t0) * 1000.0, 1)
             if f"PONG_TCP:{secret_str}".encode() in data:
                 rtts.append(rtt)
+                # Also verify 2KB bulk exchange (catches mid-stream RST/DPI)
+                payload = (f"BULK:{secret_str}:".encode() + (b"B" * 2048))[:2048] + b"\n"
+                s.sendall(payload)
+                rx_buf = b""
+                while len(rx_buf) < 16:
+                    chunk = s.recv(1024)
+                    if not chunk:
+                        break
+                    rx_buf += chunk
+                if f"BULK_OK:{secret_str}".encode() in rx_buf:
+                    bulk_ok = True
             else:
                 last_err = "unexpected reply"
         except Exception as e:
@@ -2588,19 +2982,27 @@ def probe_tcp(host, port, secret_str, attempts=2):
             s.close()
         time.sleep(0.15)
     if rtts:
-        return {"port": port, "ok": True, "rtt_ms": min(rtts), "hits": len(rtts), "attempts": attempts, "err": ""}
-    return {"port": port, "ok": False, "rtt_ms": None, "hits": 0, "attempts": attempts, "err": last_err}
+        return {
+            "port": port,
+            "ok": True,
+            "bulk_ok": bulk_ok,
+            "rtt_ms": min(rtts),
+            "hits": len(rtts),
+            "attempts": attempts,
+            "err": "",
+        }
+    return {"port": port, "ok": False, "bulk_ok": False, "rtt_ms": None, "hits": 0, "attempts": attempts, "err": last_err}
 
-def probe_raw_ipip(host, secret_bytes):
+def probe_raw_ipip(host, sec_b):
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 4)
         inner_hdr = struct.pack(
             "!BBHHHBBH4s4s",
-            0x45, 0, 20 + len(secret_bytes), 0x1234, 0, 64, 17, 0,
+            0x45, 0, 20 + len(sec_b), 0x1234, 0, 64, 17, 0,
             socket.inet_aton("10.66.66.1"),
             socket.inet_aton("10.66.66.2"),
         )
-        pkt = inner_hdr + secret_bytes
+        pkt = inner_hdr + sec_b
         sent = 0
         for _ in range(3):
             s.sendto(pkt, (host, 0))
@@ -2637,7 +3039,7 @@ try:
             break
 
         peer_ip = addr[0]
-        conn.settimeout(90.0)
+        conn.settimeout(120.0)
         f = conn.makefile("rwb", buffering=0)
 
         def send_json(obj):
@@ -2662,6 +3064,7 @@ try:
                         print(f"[INFO] Foreign server connected & authenticated: {peer_ip}", flush=True)
                         send_json({
                             "ok": True,
+                            "proto": 3,
                             "ir_ip": ir_ip,
                             "peer_ip": peer_ip,
                             "seq_prefix": seq_prefix,
@@ -2683,45 +3086,60 @@ try:
                         u_snap = [list(x) for x in udp_events]
                     send_json({"ok": True, "tcp": t_snap, "udp": u_snap})
 
+                elif cmd == "open_pair_listeners":
+                    ir_ports = msg.get("ir_ports", [])
+                    bound, busy = open_pair_listeners_fn(ir_ports)
+                    print(f"[INFO] Bound UDP pair listeners on Iran: {bound} (busy: {list(busy.keys())})", flush=True)
+                    send_json({"ok": True, "bound": bound, "busy": busy})
+
+                elif cmd == "get_pair_stats":
+                    with pair_lock:
+                        snap = dict(pair_rx)
+                    send_json({"ok": True, "rx": snap})
+
+                elif cmd == "close_pair_listeners":
+                    close_pair_listeners_fn()
+                    send_json({"ok": True})
+
                 elif cmd == "run_probes":
                     gue_ports = [int(p) for p in msg.get("gue_ports", [])]
                     wg_ports = [int(p) for p in msg.get("wg_ports", [])]
                     awg_ports = [int(p) for p in msg.get("awg_ports", [])]
                     tcp_ports = [int(p) for p in msg.get("tcp_ports", [])]
-                    sec_b = secret.encode()
-                    print(f"[INFO] Running parallel multi-port probes to {peer_ip} ...", flush=True)
+                    print(f"[INFO] Running GUE / AdvGUE / IPIP probes to {peer_ip} ...", flush=True)
 
                     results = {"gue": {}, "wg": {}, "awg": {}, "tcp": {}, "ipip": {}}
 
                     def worker_gue():
                         for p in gue_ports:
-                            pkts = [b"\x00\x04\x00\x00\x45\x00\x00\x3c" + os.urandom(16) + sec_b for _ in range(3)]
-                            results["gue"][str(p)] = probe_udp(peer_ip, p, pkts, b"PONG_GUE:", sec_b)
+                            results["gue"][str(p)] = probe_udp_gue(peer_ip, p, secret_b)
 
                     def worker_wg():
                         for p in wg_ports:
-                            pkts = [b"\x01\x00\x00\x00" + os.urandom(4) + sec_b + os.urandom(148 - 8 - len(sec_b)) for _ in range(3)]
-                            results["wg"][str(p)] = probe_udp(peer_ip, p, pkts, b"\x02\x00\x00\x00", sec_b)
+                            pkts = [b"\x01\x00\x00\x00" + os.urandom(4) + secret_b + os.urandom(148 - 8 - len(secret_b)) for _ in range(3)]
+                            results["wg"][str(p)] = probe_udp_legacy(peer_ip, p, pkts, b"\x02\x00\x00\x00", secret_b)
 
                     def worker_awg():
                         for p in awg_ports:
-                            pkts = [b"\x7a\x3c\x91\x5e" + sec_b + os.urandom(156) for _ in range(3)]
-                            results["awg"][str(p)] = probe_udp(peer_ip, p, pkts, b"\x8b\x4d\xa2\x6f", sec_b, junk_packets=2)
+                            pkts = [b"\x7a\x3c\x91\x5e" + secret_b + os.urandom(156) for _ in range(3)]
+                            results["awg"][str(p)] = probe_udp_legacy(peer_ip, p, pkts, b"\x8b\x4d\xa2\x6f", secret_b, junk_packets=2)
 
                     def worker_tcp():
                         for p in tcp_ports:
                             results["tcp"][str(p)] = probe_tcp(peer_ip, p, secret, attempts=2)
 
                     def worker_ipip():
-                        results["ipip"] = probe_raw_ipip(peer_ip, sec_b)
+                        results["ipip"] = probe_raw_ipip(peer_ip, secret_b)
 
                     threads = [
                         threading.Thread(target=worker_gue),
-                        threading.Thread(target=worker_wg),
-                        threading.Thread(target=worker_awg),
                         threading.Thread(target=worker_tcp),
                         threading.Thread(target=worker_ipip),
                     ]
+                    if wg_ports:
+                        threads.append(threading.Thread(target=worker_wg))
+                    if awg_ports:
+                        threads.append(threading.Thread(target=worker_awg))
                     for t in threads:
                         t.start()
                     for t in threads:
@@ -2739,6 +3157,7 @@ try:
         except Exception as e:
             print(f"[WARN] Session error with {peer_ip}: {e}", flush=True)
         finally:
+            close_pair_listeners_fn()
             try:
                 f.close()
                 conn.close()
@@ -2751,6 +3170,7 @@ except KeyboardInterrupt:
     print("\n[INFO] Interrupted by user.", flush=True)
 finally:
     stop_event.set()
+    close_pair_listeners_fn()
     if td_proc is not None:
         try:
             td_proc.terminate()
@@ -2771,22 +3191,23 @@ PYEOF
 }
 
 token_test_foreign() {
-    printf '\n%s=== AUTO TOKEN TEST v2: FOREIGN RUNNER (PASTE ODINT2 TOKEN) ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    printf '\n%s=== AUTO PRE-FLIGHT TEST v3: FOREIGN RUNNER (PASTE ODINT3 TOKEN) ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
     install_pkgs python3 tcpdump iptables
 
     local token
     while true; do
-        read -r -p "Paste Test Token from Iran (ODINT2: / ODINT1: / DSRT1:, '0' to cancel): " token
+        read -r -p "Paste Test Token from Iran (ODINT3: / ODINT2: / ODINT1: / DSRT1:, '0' to cancel): " token
         if [[ "$token" == "0" || -z "$token" ]]; then
             return
         fi
         if decode_test_token "$token"; then
-            log "Token decoded: Iran=${T_IR_IP} | Ctrl=${T_CTRL_PORT} | Spoof=[${T_SPOOF_PORTS}]"
-            printf '  GUE=[%s] | WG=[%s] | AWG=[%s] | AdvGUE=[%s]\n' "$T_P_GUE" "$T_P_WG" "$T_P_AWG" "$T_P_TCP"
+            log "Token v${T_VER} decoded: Iran=${T_IR_IP} | Ctrl=${T_CTRL_PORT} | Spoof=[${T_SPOOF_PORTS}]"
+            printf '  Xray sport(s)=[%s] | GUE=[%s] | AdvGUE=[%s]\n' "$T_SPORT_PROBE" "$T_P_GUE" "$T_P_TCP"
+            printf '  WG Pairs=[%s]\n  AWG Pairs=[%s]\n' "$T_WG_PAIRS" "$T_AWG_PAIRS"
             if [[ -n "$T_EXTRA_IPS" ]]; then printf '  Extra Iran IPs (from token): %s\n' "$T_EXTRA_IPS"; fi
             break
         else
-            err "Invalid Test Token. Make sure you copied the full ODINT2:... (or ODINT1:...) string."
+            err "Invalid Test Token. Make sure you copied the full ODINT3:... string."
         fi
     done
 
@@ -2824,12 +3245,20 @@ token_test_foreign() {
         fi
     fi
 
+    local loc_rule0="0"
+    if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+        loc_rule0="1"
+    fi
+    local loc_if loc_offload
+    loc_if="$(detect_iface)"
+    loc_offload="$(check_offload_status "$loc_if" | tr '\n' ';')"
+
     clean_ipt_by_tag "$TEST_COMMENT"
     open_test_port_rules_foreign
 
-    printf '\nRunning Odin Tunnel v2 multi-port, multi-vector diagnostics...\n\n'
+    printf '\nRunning Odin Tunnel v3.2 realistic pre-flight diagnostics...\n\n'
 
-    python3 - "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_P_GUE" "$T_P_WG" "$T_P_AWG" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" <<'PYEOF' || true
+    python3 - "$APP_VERSION" "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_SPORT_PROBE" "$T_P_GUE" "$T_WG_PAIRS" "$T_AWG_PAIRS" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" "$loc_rule0" "$loc_offload" <<'PYEOF' || true
 import json
 import os
 import select
@@ -2840,18 +3269,36 @@ import sys
 import threading
 import time
 
-ir_ip = sys.argv[1]
-ctrl_port = int(sys.argv[2])
-spoof_ports = [int(x) for x in sys.argv[3].split(",") if x.strip()]
-gue_ports = [int(x) for x in sys.argv[4].split(",") if x.strip()]
-wg_ports = [int(x) for x in sys.argv[5].split(",") if x.strip()]
-awg_ports = [int(x) for x in sys.argv[6].split(",") if x.strip()]
-tcp_ports = [int(x) for x in sys.argv[7].split(",") if x.strip()]
-extra_ips_raw = [x.strip() for x in sys.argv[8].split(",") if x.strip()]
-secret = sys.argv[9]
+app_version = sys.argv[1]
+ir_ip = sys.argv[2]
+ctrl_port = int(sys.argv[3])
+spoof_ports = [int(x) for x in sys.argv[4].split(",") if x.strip()]
+sport_probes = [int(x) for x in sys.argv[5].split(",") if x.strip()]
+gue_ports = [int(x) for x in sys.argv[6].split(",") if x.strip()]
+
+def parse_pairs(raw):
+    out = []
+    seen = set()
+    for item in raw.split(","):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        a, b = item.split(":", 1)
+        pair = (int(a), int(b))
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+wg_pairs = parse_pairs(sys.argv[7])
+awg_pairs = parse_pairs(sys.argv[8])
+tcp_ports = [int(x) for x in sys.argv[9].split(",") if x.strip()]
+extra_ips_raw = [x.strip() for x in sys.argv[10].split(",") if x.strip()]
+secret = sys.argv[11]
+loc_rule0 = sys.argv[12] == "1"
+loc_offload = sys.argv[13]
 secret_b = secret.encode()
 
-# Deduplicate extra Iran IPs and exclude ir_ip itself (src == dst is dropped as LAND attack)
 extra_ips = []
 for ip in extra_ips_raw:
     if ip != ir_ip and ip not in extra_ips:
@@ -2878,21 +3325,36 @@ def checksum16(data):
         s = (s & 0xFFFF) + (s >> 16)
     return (~s) & 0xFFFF
 
-def build_raw_tcp(src_ip, dst_ip, sport, dst_port, seq, syn_ack=False, ip_id=1000):
+# Realistic 12-byte Linux TCP options: MSS=1280, NOP, NOP, SACK Permitted, NOP, Window Scale 7
+REAL_TCP_OPTS = b"\x02\x04\x05\x00\x01\x01\x04\x02\x01\x03\x03\x07"
+
+def build_raw_tcp(src_ip, dst_ip, sport, dst_port, seq, mode="S", ip_id=1000, use_options=False, payload=b""):
     src_b = socket.inet_aton(src_ip)
     dst_b = socket.inet_aton(dst_ip)
-    flags = 0x12 if syn_ack else 0x02
-    ack = ((seq + 7777) & 0xFFFFFFFF) if syn_ack else 0
-    tcp_zero = struct.pack("!HHLLBBHHH", sport, dst_port, seq & 0xFFFFFFFF, ack, 0x50, flags, 64240, 0, 0)
-    pseudo = struct.pack("!4s4sBBH", src_b, dst_b, 0, socket.IPPROTO_TCP, len(tcp_zero))
-    tcp_csum = checksum16(pseudo + tcp_zero)
-    tcp_hdr = struct.pack("!HHLLBBHHH", sport, dst_port, seq & 0xFFFFFFFF, ack, 0x50, flags, 64240, tcp_csum, 0)
+    if mode == "S":
+        flags = 0x02
+        ack = 0
+    elif mode == "SA":
+        flags = 0x12
+        ack = (seq + 7777) & 0xFFFFFFFF
+    elif mode == "PA":
+        flags = 0x18
+        ack = (seq + 7777) & 0xFFFFFFFF
+    else:
+        raise ValueError(f"Unsupported TCP mode: {mode}")
 
-    total_len = 20 + len(tcp_hdr)
+    opts = REAL_TCP_OPTS if use_options else b""
+    doff = ((20 + len(opts)) // 4) << 4
+    tcp_zero = struct.pack("!HHLLBBHHH", sport, dst_port, seq & 0xFFFFFFFF, ack, doff, flags, 32120, 0, 0) + opts
+    pseudo = struct.pack("!4s4sBBH", src_b, dst_b, 0, socket.IPPROTO_TCP, len(tcp_zero) + len(payload))
+    tcp_csum = checksum16(pseudo + tcp_zero + payload)
+    tcp_hdr = struct.pack("!HHLLBBHHH", sport, dst_port, seq & 0xFFFFFFFF, ack, doff, flags, 32120, tcp_csum, 0) + opts
+
+    total_len = 20 + len(tcp_hdr) + len(payload)
     ip_zero = struct.pack("!BBHHHBBH4s4s", 0x45, 0, total_len, ip_id & 0xFFFF, 0x4000, 64, socket.IPPROTO_TCP, 0, src_b, dst_b)
     ip_csum = checksum16(ip_zero)
     ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, total_len, ip_id & 0xFFFF, 0x4000, 64, socket.IPPROTO_TCP, ip_csum, src_b, dst_b)
-    return ip_hdr + tcp_hdr
+    return ip_hdr + tcp_hdr + payload
 
 def build_raw_udp(src_ip, dst_ip, sport, dst_port, payload, ip_id=2000):
     src_b = socket.inet_aton(src_ip)
@@ -2911,7 +3373,7 @@ def build_raw_udp(src_ip, dst_ip, sport, dst_port, payload, ip_id=2000):
     ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, total_len, ip_id & 0xFFFF, 0x4000, 64, socket.IPPROTO_UDP, ip_csum, src_b, dst_b)
     return ip_hdr + udp_hdr + payload
 
-recv_counts = {"gue": {}, "wg": {}, "awg": {}, "tcp": {}, "ipip": 0}
+recv_counts = {"gue": {}, "gue_l": {}, "tcp": {}, "ipip": 0}
 recv_lock = threading.Lock()
 stop_event = threading.Event()
 busy_ports = []
@@ -2920,23 +3382,17 @@ td_ipip = None
 def start_foreign_responders():
     socks = {}
 
-    def add_udp(port, key, reply_prefix):
+    for p in gue_ports:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("0.0.0.0", port))
-            socks[s] = ("udp", key, port, reply_prefix)
+            s.bind(("0.0.0.0", p))
+            socks[s] = ("udp_gue", p)
             with recv_lock:
-                recv_counts[key][str(port)] = 0
+                recv_counts["gue"][str(p)] = 0
+                recv_counts["gue_l"][str(p)] = 0
         except Exception as e:
-            busy_ports.append(f"{key.upper()} {port}/udp busy ({e})")
-
-    for p in gue_ports:
-        add_udp(p, "gue", b"PONG_GUE:")
-    for p in wg_ports:
-        add_udp(p, "wg", b"\x02\x00\x00\x00")
-    for p in awg_ports:
-        add_udp(p, "awg", b"\x8b\x4d\xa2\x6f")
+            busy_ports.append(f"GUE {p}/udp busy ({e})")
 
     for p in tcp_ports:
         try:
@@ -2944,7 +3400,7 @@ def start_foreign_responders():
             st.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             st.bind(("0.0.0.0", p))
             st.listen(5)
-            socks[st] = ("tcp", "tcp", p, b"PONG_TCP:")
+            socks[st] = ("tcp", p)
             with recv_lock:
                 recv_counts["tcp"][str(p)] = 0
         except Exception as e:
@@ -2956,28 +3412,41 @@ def start_foreign_responders():
         except Exception:
             break
         for s in r:
-            kind, key, port, rpref = socks[s]
+            kind, port = socks[s]
             try:
-                if kind == "udp":
+                if kind == "udp_gue":
                     data, addr = s.recvfrom(4096)
                     if secret_b in data:
-                        with recv_lock:
-                            recv_counts[key][str(port)] = recv_counts[key].get(str(port), 0) + 1
-                        if key == "wg":
-                            resp = rpref + os.urandom(4) + secret_b + os.urandom(92 - 8 - len(secret_b))
-                        elif key == "awg":
-                            resp = rpref + secret_b + os.urandom(120)
+                        if len(data) >= 1000:
+                            with recv_lock:
+                                recv_counts["gue_l"][str(port)] = recv_counts["gue_l"].get(str(port), 0) + 1
+                            s.sendto(b"PONG_GUE_L:" + secret_b, addr)
                         else:
-                            resp = rpref + secret_b
-                        s.sendto(resp, addr)
+                            with recv_lock:
+                                recv_counts["gue"][str(port)] = recv_counts["gue"].get(str(port), 0) + 1
+                            s.sendto(b"PONG_GUE:" + secret_b, addr)
                 else:
                     conn, _ = s.accept()
-                    conn.settimeout(2.0)
-                    data = conn.recv(512)
-                    if secret_b in data:
+                    conn.settimeout(3.0)
+                    buf = b""
+                    while b"\n" not in buf and len(buf) < 512:
+                        c = conn.recv(256)
+                        if not c:
+                            break
+                        buf += c
+                    if secret_b in buf and b"PING_TCP:" in buf:
                         with recv_lock:
                             recv_counts["tcp"][str(port)] = recv_counts["tcp"].get(str(port), 0) + 1
                         conn.sendall(b"PONG_TCP:" + secret_b + b"\n")
+                        # Handle optional 2KB bulk echo check
+                        rest = buf.split(b"\n", 1)[1] if b"\n" in buf else b""
+                        while len(rest) < 2048:
+                            c = conn.recv(2048)
+                            if not c:
+                                break
+                            rest += c
+                        if secret_b in rest and b"BULK:" in rest and len(rest) >= 1900:
+                            conn.sendall(b"BULK_OK:" + secret_b + b"\n")
                     conn.close()
             except Exception:
                 pass
@@ -3012,18 +3481,105 @@ def start_ipip_sniffer():
             with recv_lock:
                 recv_counts["ipip"] += 1
 
+def test_wg_awg_pair(kind, ir_p, kh_p, pair_id, is_awg=False):
+    """Exact bound-socket symmetric/asymmetric test with AWG junk+init bursts + sustained data."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", kh_p))
+        s.settimeout(0.3)
+    except Exception as e:
+        return {"ir_p": ir_p, "kh_p": kh_p, "skip": True, "err": f"KH {kh_p}/udp busy ({e})"}
+
+    init_tag = "AWG_INIT" if is_awg else "WG_INIT"
+    expect_pref = (b"ODIN_AWG_R:" if is_awg else b"ODIN_WG_R:") + secret_b + f":{pair_id}:".encode()
+    data_pref = b"ODIN_DATA_R:" + secret_b + f":{pair_id}:".encode()
+    init_len = 229 if is_awg else 148
+    hs_ok = 0
+    sust_ok = 0
+    rtts = []
+
+    try:
+        # 3 handshake rounds matching real WG / AWG bursts
+        for rnd in range(3):
+            if is_awg:
+                for _ in range(5):
+                    s.sendto(os.urandom(55 + (rnd * 7) % 35), (ir_ip, ir_p))
+                    time.sleep(0.005)
+            hdr = f"{secret}:{init_tag}:{pair_id}:{rnd}:".encode()
+            pkt = hdr.ljust(init_len, b"\x41")[:init_len]
+            t0 = time.monotonic()
+            s.sendto(pkt, (ir_ip, ir_p))
+            deadline = t0 + 1.2
+            got = False
+            while time.monotonic() < deadline:
+                s.settimeout(max(0.05, deadline - time.monotonic()))
+                try:
+                    data, addr = s.recvfrom(4096)
+                    if addr[1] == ir_p and data.startswith(expect_pref):
+                        rtts.append((time.monotonic() - t0) * 1000.0)
+                        got = True
+                        break
+                except socket.timeout:
+                    break
+                except Exception:
+                    break
+            if got:
+                hs_ok += 1
+            if rnd < 2:
+                time.sleep(0.65)
+
+        # 5 sustained 128B packets (catches stateful drops triggered after handshake)
+        for seq in range(5):
+            hdr = f"{secret}:DATA:{pair_id}:{seq}:".encode()
+            pkt = hdr.ljust(128, b"\x52")[:128]
+            t0 = time.monotonic()
+            s.sendto(pkt, (ir_ip, ir_p))
+            deadline = t0 + 0.9
+            got = False
+            while time.monotonic() < deadline:
+                s.settimeout(max(0.05, deadline - time.monotonic()))
+                try:
+                    data, addr = s.recvfrom(4096)
+                    if addr[1] == ir_p and data.startswith(data_pref):
+                        got = True
+                        break
+                except socket.timeout:
+                    break
+                except Exception:
+                    break
+            if got:
+                sust_ok += 1
+            time.sleep(0.22)
+    finally:
+        s.close()
+
+    return {
+        "ir_p": ir_p,
+        "kh_p": kh_p,
+        "pair_id": pair_id,
+        "init_tag": init_tag,
+        "skip": False,
+        "hs_ok": hs_ok,
+        "hs_sent": 3,
+        "sust_ok": sust_ok,
+        "sust_sent": 5,
+        "avg_ms": round(sum(rtts) / len(rtts), 1) if rtts else None,
+        "ok": (hs_ok >= 2 and sust_ok >= 3),
+    }
+
 threading.Thread(target=start_foreign_responders, daemon=True).start()
 threading.Thread(target=start_ipip_sniffer, daemon=True).start()
 time.sleep(0.5)
 
 ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-ctrl.settimeout(90.0)
+ctrl.settimeout(120.0)
 try:
     ctrl.connect((ir_ip, ctrl_port))
 except Exception as e:
     stop_event.set()
     print(f"[ERROR] Cannot connect to Iran Test Agent at {ir_ip}:{ctrl_port} ({e})", flush=True)
-    print("Make sure Option 1 (Iran Auto Token Test) is running and Control TCP port is reachable.", flush=True)
+    print("Make sure Option 1 (Iran Pre-Flight Agent v3) is running and Control TCP port is reachable.", flush=True)
     sys.exit(1)
 
 local_ip = ctrl.getsockname()[0]
@@ -3041,10 +3597,15 @@ try:
     hello = rpc({"cmd": "hello", "secret": secret})
     if not hello.get("ok"):
         raise RuntimeError(f"Auth failed: {hello.get('err')}")
+    ir_proto = int(hello.get("proto", 2))
     kh_seen_ip = hello.get("peer_ip", local_ip)
     seq_prefix = int(hello.get("seq_prefix", int(secret[:8], 16) & 0xFFFF0000))
     if seq_prefix == 0:
         seq_prefix = 0x5A3C0000
+
+    if ir_proto < 3:
+        print("[WARN] Iran server appears to be running an older odintunnel.sh (< v3.2.0).", flush=True)
+        print("       Update odintunnel.sh on BOTH servers for full ODINT3 pair testing.", flush=True)
 
     raw_errors = []
     try:
@@ -3061,27 +3622,34 @@ try:
         seq_counter += 1
         return val
 
-    def send_tcp_batch(group_name, src_ip, dst_port, count, syn_ack=False, fixed_sport=None, spacing=0.42):
+    def send_tcp_batch(group_name, src_ip, dst_port, count, mode="S", fixed_sport=None, use_options=False, payload_len=0, spacing=0.40):
         global ip_id_counter
         expected = []
         if raw_sock is None:
             return expected
+        payload = (b"ODIN" + secret_b + b"D" * payload_len)[:payload_len] if payload_len > 0 else b""
         for i in range(count):
             sport = fixed_sport if fixed_sport is not None else (43000 + ((seq_counter * 17) % 15000))
             seq = next_seq()
             ip_id_counter += 1
-            ftag = "SA" if syn_ack else "S"
-            pkt = build_raw_tcp(src_ip, ir_ip, sport, dst_port, seq, syn_ack=syn_ack, ip_id=ip_id_counter)
+            pkt = build_raw_tcp(src_ip, ir_ip, sport, dst_port, seq, mode=mode, ip_id=ip_id_counter, use_options=use_options, payload=payload)
             try:
                 raw_sock.sendto(pkt, (ir_ip, 0))
             except Exception as e:
                 raw_errors.append(f"{group_name} send error: {e}")
-            expected.append((dst_port, kh_seen_ip if src_ip == local_ip else src_ip, ftag, seq))
+            expected.append((dst_port, kh_seen_ip if src_ip == local_ip else src_ip, mode, seq, payload_len))
             if i + 1 < count:
                 time.sleep(spacing)
         return expected
 
-    def send_udp_batch(group_name, src_ip, dst_port, count, payload_len, spacing=0.38):
+    def match_tcp(elist, seen_set, min_len=0):
+        hits = 0
+        for dst_p, s_ip, m, seq, plen in elist:
+            if any(x[0] == dst_p and x[1] == s_ip and x[2] == m and x[3] == seq and x[4] >= min_len for x in seen_set):
+                hits += 1
+        return (hits, len(elist))
+
+    def send_udp_batch(group_name, src_ip, dst_port, count, payload_len, spacing=0.35):
         global ip_id_counter
         expected = []
         if raw_sock is None:
@@ -3101,37 +3669,42 @@ try:
                 time.sleep(spacing)
         return expected
 
-    # --- [1/4] Non-spoofed Control Probe across all candidate spoof ports ---
-    print(f"[1/4] Probing non-spoofed CONTROL reachability on {len(spoof_ports)} port(s): {spoof_ports} ...", flush=True)
+    def unpack_tcp_seen(ev_obj):
+        out = set()
+        for row in ev_obj.get("tcp", []):
+            if len(row) >= 5:
+                out.add((row[0], row[1], row[2], row[3], row[4]))
+            elif len(row) == 4:
+                out.add((row[0], row[1], row[2], row[3], 0))
+        return out
+
+    # --- [1/4] Non-spoofed Control Reachability (SYN, SYN-ACK w/ options, UDP) ---
+    print(f"[1/4] Probing non-spoofed CONTROL reachability on {spoof_ports} ...", flush=True)
     rpc({"cmd": "reset_events"})
     ctrl_expected = {p: [] for p in spoof_ports}
     for rnd in range(3):
         for p in spoof_ports:
-            ctrl_expected[p].extend(send_tcp_batch(f"ctrl_{p}", local_ip, p, count=1, syn_ack=False, spacing=0))
+            ctrl_expected[p].extend(send_tcp_batch(f"ctrl_{p}", local_ip, p, count=1, mode="S", spacing=0))
         if rnd < 2:
             time.sleep(0.45)
     time.sleep(1.5)
-    ev = rpc({"cmd": "get_events"})
-    tcp_seen = {tuple(x) for x in ev.get("tcp", [])}
+    tcp_seen = unpack_tcp_seen(rpc({"cmd": "get_events"}))
+    ctrl_counts = {p: match_tcp(ctrl_expected[p], tcp_seen)[0] for p in spoof_ports}
 
-    ctrl_counts = {p: sum(1 for k in ctrl_expected[p] if k in tcp_seen) for p in spoof_ports}
-
-    # Slow-pace retry on partial loss ports (distinguishes anti-DDoS rate-limit from hard block)
     rate_limited_ports = set()
     partial_ports = [p for p in spoof_ports if 0 < ctrl_counts[p] < 3]
     if partial_ports:
-        print(f"      Slow-pace retry (1.0s spacing) on partial ports {partial_ports} ...", flush=True)
+        print(f"      Slow-pace retry (1.0s) on partial ports {partial_ports} ...", flush=True)
         retry_expected = {p: [] for p in partial_ports}
         for rnd in range(2):
             for p in partial_ports:
-                retry_expected[p].extend(send_tcp_batch(f"ctrl_slow_{p}", local_ip, p, count=1, syn_ack=False, spacing=0))
+                retry_expected[p].extend(send_tcp_batch(f"ctrl_slow_{p}", local_ip, p, count=1, mode="S", spacing=0))
             if rnd == 0:
                 time.sleep(1.0)
         time.sleep(1.5)
-        ev2 = rpc({"cmd": "get_events"})
-        tcp_seen.update(tuple(x) for x in ev2.get("tcp", []))
+        tcp_seen.update(unpack_tcp_seen(rpc({"cmd": "get_events"})))
         for p in partial_ports:
-            slow_hits = sum(1 for k in retry_expected[p] if k in tcp_seen)
+            slow_hits = match_tcp(retry_expected[p], tcp_seen)[0]
             if slow_hits == 2:
                 rate_limited_ports.add(p)
             ctrl_counts[p] = max(ctrl_counts[p], slow_hits)
@@ -3139,118 +3712,131 @@ try:
     open_ports = [p for p in spoof_ports if ctrl_counts[p] >= 2]
     lossy_ports = [p for p in spoof_ports if ctrl_counts[p] == 1]
     blocked_ports = [p for p in spoof_ports if ctrl_counts[p] == 0]
-
-    # Prefer 3/3 ports first, then order in spoof_ports
     ranked_open = sorted(open_ports, key=lambda p: (-ctrl_counts[p], spoof_ports.index(p)))
     primary_port = ranked_open[0] if ranked_open else (lossy_ports[0] if lossy_ports else None)
     secondary_port = ranked_open[1] if len(ranked_open) >= 2 else None
 
-    # --- [2/4] Multi-Vector Spoofing Matrix ---
+    ctrl_sa_hits = (0, 0)
+    ctrl_udp_hits = (0, 0)
     spoof_matrix = {}
-    udp_ctrl_hits = (0, 0)
+    sport_results = {}
     neighbor_ip = compute_ir_neighbor(ir_ip)
 
+    # --- [2/4] Realistic Multi-Vector Spoofing Matrix ---
     if primary_port is not None:
-        print(f"[2/4] Testing multi-vector spoofing on open port {primary_port} (TCP SYN / SYN-ACK / ECMP / UDP) ...", flush=True)
+        print(f"[2/4] Testing realistic spoofing matrix on port {primary_port} (options SYN-ACK, 1200B PSH+ACK, ECMP) ...", flush=True)
         rpc({"cmd": "reset_events"})
         exp_tcp = {}
         exp_udp = {}
 
-        # Non-spoofed UDP control on primary_port
-        exp_udp["ctrl_udp"] = send_udp_batch("ctrl_udp", local_ip, primary_port, count=3, payload_len=27, spacing=0.32)
+        # Non-spoofed controls for SYN-ACK (w/ options) and UDP
+        exp_tcp["ctrl_sa"] = send_tcp_batch("ctrl_sa", local_ip, primary_port, count=3, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.35)
+        exp_udp["ctrl_udp"] = send_udp_batch("ctrl_udp", local_ip, primary_port, count=3, payload_len=27, spacing=0.30)
 
-        # External spoof (1.2.3.4)
-        exp_tcp["ext_syn"] = send_tcp_batch("ext_syn", "1.2.3.4", primary_port, count=3, syn_ack=False, spacing=0.40)
-        exp_tcp["ext_sa_fix"] = send_tcp_batch("ext_sa_fix", "1.2.3.4", primary_port, count=4, syn_ack=True, fixed_sport=45454, spacing=0.40)
-        exp_tcp["ext_sa_var"] = send_tcp_batch("ext_sa_var", "1.2.3.4", primary_port, count=4, syn_ack=True, fixed_sport=None, spacing=0.40)
+        # External 1.2.3.4: SYN, SYN-ACK w/ real options on actual Xray sport(s), ECMP var sport, 1200B PSH+ACK, UDP
+        exp_tcp["ext_syn"] = send_tcp_batch("ext_syn", "1.2.3.4", primary_port, count=3, mode="S", spacing=0.38)
+        for sp in sport_probes:
+            exp_tcp[f"ext_sa_sp_{sp}"] = send_tcp_batch(f"ext_sa_{sp}", "1.2.3.4", primary_port, count=3, mode="SA", fixed_sport=sp, use_options=True, spacing=0.38)
+        exp_tcp["ext_sa_var"] = send_tcp_batch("ext_sa_var", "1.2.3.4", primary_port, count=4, mode="SA", fixed_sport=None, use_options=True, spacing=0.38)
+        exp_tcp["ext_pa_1200"] = send_tcp_batch("ext_pa_1200", "1.2.3.4", primary_port, count=3, mode="PA", fixed_sport=sport_probes[0], use_options=True, payload_len=1200, spacing=0.45)
+        if secondary_port is not None:
+            exp_tcp["ext_syn_p2"] = send_tcp_batch("ext_syn_p2", "1.2.3.4", secondary_port, count=3, mode="S", spacing=0.38)
         exp_udp["ext_udp"] = send_udp_batch("ext_udp", "1.2.3.4", primary_port, count=3, payload_len=29, spacing=0.35)
 
-        if secondary_port is not None:
-            exp_tcp["ext_syn_p2"] = send_tcp_batch("ext_syn_p2", "1.2.3.4", secondary_port, count=3, syn_ack=False, spacing=0.40)
-
         # Iran /24 neighbor spoof
-        exp_tcp["nbr_syn"] = send_tcp_batch("nbr_syn", neighbor_ip, primary_port, count=3, syn_ack=False, spacing=0.40)
-        exp_tcp["nbr_sa"] = send_tcp_batch("nbr_sa", neighbor_ip, primary_port, count=3, syn_ack=True, fixed_sport=45455, spacing=0.40)
+        exp_tcp["nbr_syn"] = send_tcp_batch("nbr_syn", neighbor_ip, primary_port, count=3, mode="S", spacing=0.38)
+        exp_tcp["nbr_sa"] = send_tcp_batch("nbr_sa", neighbor_ip, primary_port, count=3, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.38)
         exp_udp["nbr_udp"] = send_udp_batch("nbr_udp", neighbor_ip, primary_port, count=3, payload_len=31, spacing=0.35)
 
         # Optional cross-DC Iran server IP(s)
         for idx, eip in enumerate(extra_ips):
             print(f"      Testing cross-DC Iran-source spoof: {eip} -> {ir_ip}:{primary_port} ...", flush=True)
-            exp_tcp[f"ex{idx}_syn"] = send_tcp_batch(f"ex{idx}_syn", eip, primary_port, count=3, syn_ack=False, spacing=0.40)
-            exp_tcp[f"ex{idx}_sa_fix"] = send_tcp_batch(f"ex{idx}_sa_fix", eip, primary_port, count=4, syn_ack=True, fixed_sport=45460 + idx, spacing=0.40)
-            exp_tcp[f"ex{idx}_sa_var"] = send_tcp_batch(f"ex{idx}_sa_var", eip, primary_port, count=4, syn_ack=True, fixed_sport=None, spacing=0.40)
+            exp_tcp[f"ex{idx}_syn"] = send_tcp_batch(f"ex{idx}_syn", eip, primary_port, count=3, mode="S", spacing=0.38)
+            exp_tcp[f"ex{idx}_sa_fix"] = send_tcp_batch(f"ex{idx}_sa_fix", eip, primary_port, count=4, mode="SA", fixed_sport=sport_probes[0], use_options=True, spacing=0.38)
+            exp_tcp[f"ex{idx}_sa_var"] = send_tcp_batch(f"ex{idx}_sa_var", eip, primary_port, count=4, mode="SA", fixed_sport=None, use_options=True, spacing=0.38)
+            exp_tcp[f"ex{idx}_pa_1200"] = send_tcp_batch(f"ex{idx}_pa_1200", eip, primary_port, count=3, mode="PA", fixed_sport=sport_probes[0], use_options=True, payload_len=1200, spacing=0.45)
             exp_udp[f"ex{idx}_udp"] = send_udp_batch(f"ex{idx}_udp", eip, primary_port, count=3, payload_len=33 + (idx % 5), spacing=0.35)
 
-        time.sleep(2.2)
+        time.sleep(2.4)
         ev_sp = rpc({"cmd": "get_events"})
-        t_seen = {tuple(x) for x in ev_sp.get("tcp", [])}
+        t_seen = unpack_tcp_seen(ev_sp)
         u_seen = {tuple(x) for x in ev_sp.get("udp", [])}
 
         for k, elist in exp_tcp.items():
-            spoof_matrix[k] = (sum(1 for x in elist if x in t_seen), len(elist))
+            min_l = 1150 if "pa_1200" in k else 0
+            hits = match_tcp(elist, t_seen, min_len=min_l)
+            if k == "ctrl_sa":
+                ctrl_sa_hits = hits
+            elif k.startswith("ext_sa_sp_"):
+                sp_num = int(k.split("ext_sa_sp_", 1)[1])
+                sport_results[sp_num] = hits
+            else:
+                spoof_matrix[k] = hits
         for k, elist in exp_udp.items():
             hits = (sum(1 for x in elist if x in u_seen), len(elist))
             if k == "ctrl_udp":
-                udp_ctrl_hits = hits
+                ctrl_udp_hits = hits
             else:
                 spoof_matrix[k] = hits
     else:
-        print("[2/4] Skipping spoof matrix: all candidate spoof ports failed non-spoofed CONTROL probe.", flush=True)
+        print("[2/4] Skipping spoof matrix: all candidate spoof ports failed CONTROL.", flush=True)
 
-    # --- [3/4] Parallel Multi-Port Tunnel Protocol Probes ---
-    print("[3/4] Running parallel multi-port tunnel protocol probes (Iran -> Foreign) ...", flush=True)
+    # --- [3/4] GUE / AdvGUE / IPIP + Exact Symmetric vs Asymmetric WG/AWG Pair Tests ---
+    print("[3/4] Testing GUE (small+1200B), AdvGUE (TCP+2KB), and exact WG/AWG port pairs ...", flush=True)
     probe_resp = rpc({
         "cmd": "run_probes",
         "gue_ports": gue_ports,
-        "wg_ports": wg_ports,
-        "awg_ports": awg_ports,
+        "wg_ports": [] if ir_proto >= 3 else sorted({b for _, b in wg_pairs}),
+        "awg_ports": [] if ir_proto >= 3 else sorted({b for _, b in awg_pairs}),
         "tcp_ports": tcp_ports,
     })
-    time.sleep(0.6)
+    time.sleep(0.5)
+
+    wg_pair_res = []
+    awg_pair_res = []
+    pair_rx_stats = {}
+    ir_busy_map = {}
+
+    if ir_proto >= 3:
+        all_ir_ports = sorted({a for a, _ in wg_pairs + awg_pairs})
+        print(f"      Testing {len(wg_pairs)} WG + {len(awg_pairs)} AWG bound-socket pair(s) (burst + sustained) ...", flush=True)
+        op = rpc({"cmd": "open_pair_listeners", "ir_ports": all_ir_ports})
+        bound_ir = set(op.get("bound", []))
+        ir_busy_map = op.get("busy", {})
+
+        for idx, (ir_p, kh_p) in enumerate(wg_pairs):
+            if ir_p not in bound_ir:
+                wg_pair_res.append({"ir_p": ir_p, "kh_p": kh_p, "skip": True, "err": f"IR {ir_p}/udp busy ({ir_busy_map.get(str(ir_p), 'busy')})"})
+            else:
+                wg_pair_res.append(test_wg_awg_pair("wg", ir_p, kh_p, f"W{idx}", is_awg=False))
+
+        for idx, (ir_p, kh_p) in enumerate(awg_pairs):
+            if ir_p not in bound_ir:
+                awg_pair_res.append({"ir_p": ir_p, "kh_p": kh_p, "skip": True, "err": f"IR {ir_p}/udp busy ({ir_busy_map.get(str(ir_p), 'busy')})"})
+            else:
+                awg_pair_res.append(test_wg_awg_pair("awg", ir_p, kh_p, f"A{idx}", is_awg=True))
+
+        pair_rx_stats = rpc({"cmd": "get_pair_stats"}).get("rx", {})
+        rpc({"cmd": "close_pair_listeners"})
+
     with recv_lock:
         kh_recv = {
             "gue": dict(recv_counts["gue"]),
-            "wg": dict(recv_counts["wg"]),
-            "awg": dict(recv_counts["awg"]),
+            "gue_l": dict(recv_counts["gue_l"]),
             "tcp": dict(recv_counts["tcp"]),
             "ipip": recv_counts["ipip"],
         }
 
-    print("[4/4] Compiling comprehensive report...\n", flush=True)
+    print("[4/4] Compiling realistic pre-flight report...\n", flush=True)
 
     res = probe_resp["results"]
-
-    def best_udp_port(key, port_list, allow_oneway=False):
-        scored = []
-        for p in port_list:
-            d = res[key].get(str(p), {"sent": 3, "replies": 0, "avg_ms": None})
-            rx = kh_recv[key].get(str(p), 0)
-            ok = (d["replies"] > 0) or (allow_oneway and rx > 0)
-            if ok:
-                rtt_sort = d["avg_ms"] if d["avg_ms"] is not None else 9999.0
-                scored.append((-d["replies"], -rx, rtt_sort, p, d["avg_ms"]))
-        scored.sort()
-        return scored[0] if scored else None
-
-    def best_tcp_port(port_list):
-        scored = []
-        for p in port_list:
-            d = res["tcp"].get(str(p), {"ok": False, "rtt_ms": None, "hits": 0})
-            if d["ok"]:
-                scored.append((-d.get("hits", 1), d["rtt_ms"] if d["rtt_ms"] is not None else 9999.0, p, d["rtt_ms"]))
-        scored.sort()
-        return scored[0] if scored else None
-
-    best_gue = best_udp_port("gue", gue_ports, allow_oneway=True)
-    best_wg = best_udp_port("wg", wg_ports, allow_oneway=False)
-    best_awg = best_udp_port("awg", awg_ports, allow_oneway=False)
-    best_tcp = best_tcp_port(tcp_ports)
-    ipip_ok = kh_recv["ipip"] > 0
 
     def fmt_hits(pair):
         return f"{pair[0]}/{pair[1]}"
 
     def tag_for(hits, total, warn_only=False):
+        if total == 0:
+            return "[SKIP]"
         if hits >= max(1, total - 1) and hits > 0:
             return "[PASS]"
         if hits > 0:
@@ -3258,182 +3844,256 @@ try:
         return "[WARN]" if warn_only else "[FAIL]"
 
     ext_syn = spoof_matrix.get("ext_syn", (0, 0))
-    ext_sa_fix = spoof_matrix.get("ext_sa_fix", (0, 0))
     ext_sa_var = spoof_matrix.get("ext_sa_var", (0, 0))
-    ext_udp = spoof_matrix.get("ext_udp", (0, 0))
+    ext_pa_1200 = spoof_matrix.get("ext_pa_1200", (0, 0))
     ext_syn_p2 = spoof_matrix.get("ext_syn_p2", None)
+    ext_udp = spoof_matrix.get("ext_udp", (0, 0))
     nbr_syn = spoof_matrix.get("nbr_syn", (0, 0))
     nbr_sa = spoof_matrix.get("nbr_sa", (0, 0))
     nbr_udp = spoof_matrix.get("nbr_udp", (0, 0))
 
-    tcp_spoof_ok = (ext_syn[0] > 0) or (ext_sa_fix[0] > 0) or (ext_sa_var[0] > 0) or (ext_syn_p2 is not None and ext_syn_p2[0] > 0)
-    udp_spoof_ok = ext_udp[0] > 0
+    primary_sp = sport_probes[0]
+    ext_sa_primary = sport_results.get(primary_sp, (0, 0))
+    any_sa_ok = any(h[0] > 0 for h in sport_results.values()) or ext_sa_var[0] > 0
+    syn_ok = ext_syn[0] > 0 or (ext_syn_p2 is not None and ext_syn_p2[0] > 0)
+    large_ok = ext_pa_1200[0] > 0
+
     ecmp_warn = False
-    if ext_sa_fix[1] > 0 and ext_sa_var[1] > 0:
-        if (ext_sa_fix[0] == 0 and ext_sa_var[0] > 0) or (ext_sa_fix[0] >= 3 and 0 < ext_sa_var[0] < ext_sa_var[1]):
+    if ext_sa_primary[1] > 0 and ext_sa_var[1] > 0:
+        if (ext_sa_primary[0] >= 3 and ext_sa_var[0] < ext_sa_var[1]) or (ext_sa_primary[0] == 0 and ext_sa_var[0] > 0):
             ecmp_warn = True
-        if ext_sa_fix[0] == ext_sa_fix[1] and ext_sa_var[0] == 0:
-            ecmp_warn = True
+
+    # Score tunnel modes
+    best_gue = None
+    gue_scored = []
+    for p in gue_ports:
+        rx_s = kh_recv["gue"].get(str(p), 0)
+        rx_l = kh_recv["gue_l"].get(str(p), 0)
+        d = res["gue"].get(str(p), {"replies": 0, "avg_ms": None})
+        if rx_s > 0 and rx_l > 0:
+            gue_scored.append((-rx_l, -rx_s, d["avg_ms"] if d["avg_ms"] is not None else 9999.0, p, d["avg_ms"]))
+    gue_scored.sort()
+    if gue_scored:
+        best_gue = gue_scored[0]
+
+    best_tcp = None
+    tcp_scored = []
+    for p in tcp_ports:
+        d = res["tcp"].get(str(p), {"ok": False, "bulk_ok": False, "rtt_ms": None, "hits": 0})
+        if d["ok"]:
+            tcp_scored.append((0 if d.get("bulk_ok") else 1, -d.get("hits", 1), d["rtt_ms"] if d["rtt_ms"] is not None else 9999.0, p, d["rtt_ms"], d.get("bulk_ok", False)))
+    tcp_scored.sort()
+    if tcp_scored:
+        best_tcp = tcp_scored[0]
+
+    def pick_best_pair(plist):
+        ok_list = [x for x in plist if not x.get("skip") and x.get("ok")]
+        # Prefer asymmetric? No, prefer highest score then lowest RTT; ties slightly prefer asymmetric for DPI resilience
+        ok_list.sort(key=lambda x: (-x["hs_ok"], -x["sust_ok"], 0 if x["ir_p"] != x["kh_p"] else 1, x["avg_ms"] if x["avg_ms"] is not None else 9999.0))
+        return ok_list[0] if ok_list else None
+
+    best_wg = pick_best_pair(wg_pair_res)
+    best_awg = pick_best_pair(awg_pair_res)
+    wg_sym_fail = any((not x.get("skip")) and x["ir_p"] == x["kh_p"] and not x["ok"] for x in wg_pair_res)
+    awg_sym_fail = any((not x.get("skip")) and x["ir_p"] == x["kh_p"] and not x["ok"] for x in awg_pair_res)
+    wg_asym_ok = any((not x.get("skip")) and x["ir_p"] != x["kh_p"] and x["ok"] for x in wg_pair_res)
+    awg_asym_ok = any((not x.get("skip")) and x["ir_p"] != x["kh_p"] and x["ok"] for x in awg_pair_res)
+
+    ipip_ok = kh_recv["ipip"] > 0
 
     lines = []
     lines.append("========================================================================")
-    lines.append(f"  ODIN TUNNEL v3.1 DIAGNOSTIC  |  Iran {ir_ip} <-> Foreign {kh_seen_ip}")
+    lines.append(f"  ODIN TUNNEL v{app_version} PRE-FLIGHT  |  Iran {ir_ip} <-> Foreign {kh_seen_ip}")
     lines.append("========================================================================")
 
-    if raw_errors or busy_ports:
-        lines.append("  Notices:")
+    if raw_errors or busy_ports or loc_rule0 or loc_offload:
+        lines.append("  Environment & Local Notices:")
+        if loc_rule0:
+            lines.append("    ! Foreign currently has '0: from all lookup local' (normal if no WG/AWG DSR active yet;")
+            lines.append("      v3.2 setup now verifies its removal strictly).")
+        if "tx-checksumming: on" in loc_offload:
+            lines.append("    i Foreign NIC has tx-checksumming ON (if live DSR stalls later, test ethtool -K <nic> tx off).")
         for e in raw_errors[:4]:
             lines.append(f"    ! {e}")
         for b in busy_ports:
             lines.append(f"    ! {b}")
         lines.append("------------------------------------------------------------------------")
 
-    lines.append("  [A] CONTROL & PORT REACHABILITY (NON-SPOOFED REAL IP)")
+    lines.append("  [A] CONTROL REACHABILITY (NON-SPOOFED REAL IP -> IRAN)")
     for p in spoof_ports:
         c = ctrl_counts[p]
         if c >= 2:
-            note = "OPEN (rate-limit noted on fast burst)" if p in rate_limited_ports else "OPEN"
+            note = "OPEN (rate-limit noted on burst)" if p in rate_limited_ports else "OPEN"
             st = "[PASS]"
         elif c == 1:
-            note = "LOSSY (heavy drop or rate-limit)"
+            note = "LOSSY"
             st = "[WARN]"
         else:
-            note = "BLOCKED (upstream/DC firewall drops this port -- NOT uRPF!)"
+            note = "BLOCKED (DC/upstream firewall -- NOT uRPF)"
             st = "[FAIL]"
-        lines.append(f"    {st} TCP port {p:<5} : {c}/3 received  -- {note}")
+        lines.append(f"    {st} TCP SYN    port {p:<5} : {c}/3 received -- {note}")
     if primary_port is not None:
-        u_st = "[PASS]" if udp_ctrl_hits[0] >= 2 else ("[WARN]" if udp_ctrl_hits[0] == 1 else "[FAIL]")
-        u_note = "OPEN" if udp_ctrl_hits[0] >= 2 else ("LOSSY" if udp_ctrl_hits[0] == 1 else "BLOCKED/FILTERED")
-        lines.append(f"    {u_st} UDP port {primary_port:<5} : {fmt_hits(udp_ctrl_hits)} received  -- {u_note}")
+        sa_note = "OPEN" if ctrl_sa_hits[0] >= 2 else ("LOSSY" if ctrl_sa_hits[0] == 1 else "BLOCKED (path filters SYN-ACK!)")
+        lines.append(f"    {tag_for(*ctrl_sa_hits)} TCP SYNACK port {primary_port:<5} : {fmt_hits(ctrl_sa_hits)} received -- {sa_note} (w/ TCP opts)")
+        u_note = "OPEN" if ctrl_udp_hits[0] >= 2 else ("LOSSY" if ctrl_udp_hits[0] == 1 else "BLOCKED/FILTERED")
+        lines.append(f"    {tag_for(*ctrl_udp_hits)} UDP        port {primary_port:<5} : {fmt_hits(ctrl_udp_hits)} received -- {u_note}")
 
     lines.append("------------------------------------------------------------------------")
-    lines.append(f"  [B] DSR IP SPOOFING MATRIX (Primary port: {primary_port if primary_port else 'N/A'})")
+    lines.append(f"  [B] REALISTIC DSR SPOOFING MATRIX (Primary dst port: {primary_port if primary_port else 'N/A'})")
     if primary_port is None:
-        lines.append("    [SKIP] Could not test spoofing because no candidate port passed CONTROL.")
-        lines.append("           Re-run Option 1 with different open spoof ports (e.g. 29444,39444).")
+        lines.append("    [SKIP] No candidate spoof port passed CONTROL.")
     else:
-        lines.append(f"    External 1.2.3.4       TCP SYN         : {tag_for(*ext_syn)} {fmt_hits(ext_syn)}")
-        lines.append(f"    External 1.2.3.4       TCP SYN-ACK fix : {tag_for(*ext_sa_fix)} {fmt_hits(ext_sa_fix)}")
-        lines.append(f"    External 1.2.3.4       TCP SYN-ACK var : {tag_for(*ext_sa_var)} {fmt_hits(ext_sa_var)}  (ECMP check)")
+        lines.append(f"    External 1.2.3.4 TCP SYN                  : {tag_for(*ext_syn)} {fmt_hits(ext_syn)}")
+        for sp in sport_probes:
+            h = sport_results[sp]
+            lines.append(f"    External 1.2.3.4 TCP SYN-ACK (sp={sp:<5}) : {tag_for(*h)} {fmt_hits(h)}  (real MSS/SACK/WS opts)")
+        lines.append(f"    External 1.2.3.4 TCP SYN-ACK (var sport)  : {tag_for(*ext_sa_var)} {fmt_hits(ext_sa_var)}  (ECMP check)")
+        lines.append(f"    External 1.2.3.4 TCP PSH+ACK (1200B data) : {tag_for(*ext_pa_1200)} {fmt_hits(ext_pa_1200)}  (MTU/DPI large pkt)")
         if ext_syn_p2 is not None:
-            lines.append(f"    External 1.2.3.4 (p2={secondary_port:<5}) TCP SYN     : {tag_for(*ext_syn_p2)} {fmt_hits(ext_syn_p2)}")
-        lines.append(f"    External 1.2.3.4       UDP             : {tag_for(*ext_udp, warn_only=(udp_ctrl_hits[0]==0))} {fmt_hits(ext_udp)}")
-        lines.append(f"    Iran /24 ({neighbor_ip:<15}) SYN/SA/UDP : {fmt_hits(nbr_syn)} / {fmt_hits(nbr_sa)} / {fmt_hits(nbr_udp)}  (0/3 often normal on Iran LAN uRPF)")
+            lines.append(f"    External 1.2.3.4 TCP SYN (p2={secondary_port:<5})       : {tag_for(*ext_syn_p2)} {fmt_hits(ext_syn_p2)}")
+        lines.append(f"    External 1.2.3.4 UDP                      : {tag_for(*ext_udp, warn_only=(ctrl_udp_hits[0]==0))} {fmt_hits(ext_udp)}")
+        lines.append(f"    Iran /24 ({neighbor_ip:<15}) SYN/SA/UDP    : {fmt_hits(nbr_syn)} / {fmt_hits(nbr_sa)} / {fmt_hits(nbr_udp)}  (0/3 often LAN uRPF)")
 
         for idx, eip in enumerate(extra_ips):
             es = spoof_matrix.get(f"ex{idx}_syn", (0, 0))
             eaf = spoof_matrix.get(f"ex{idx}_sa_fix", (0, 0))
             eav = spoof_matrix.get(f"ex{idx}_sa_var", (0, 0))
+            epa = spoof_matrix.get(f"ex{idx}_pa_1200", (0, 0))
             eu = spoof_matrix.get(f"ex{idx}_udp", (0, 0))
-            e_ok = (es[0] > 0) or (eaf[0] > 0) or (eav[0] > 0)
-            est = "[PASS]" if (eaf[0] >= 3 and eav[0] >= 3) else ("[WARN]" if e_ok else "[FAIL]")
-            lines.append(f"    Extra Iran {eip:<15} : {est} SYN {fmt_hits(es)} | SA-fix {fmt_hits(eaf)} | SA-var {fmt_hits(eav)} | UDP {fmt_hits(eu)}")
-            if eaf[1] > 0 and eav[1] > 0 and ((eaf[0] >= 3 and 0 < eav[0] < eav[1]) or (eaf[0] == 0 and eav[0] > 0)):
+            est = "[PASS]" if (eaf[0] >= 2 and eav[0] >= 3 and epa[0] >= 2) else ("[WARN]" if (es[0] > 0 or eaf[0] > 0 or eav[0] > 0) else "[FAIL]")
+            lines.append(f"    Cross-DC {eip:<15} : {est} SYN {fmt_hits(es)} | SA-fix {fmt_hits(eaf)} | SA-var {fmt_hits(eav)} | 1200B {fmt_hits(epa)} | UDP {fmt_hits(eu)}")
+            if eaf[1] > 0 and eav[1] > 0 and ((eaf[0] >= 3 and eav[0] < eav[1]) or (eaf[0] == 0 and eav[0] > 0)):
                 ecmp_warn = True
 
     lines.append("------------------------------------------------------------------------")
-    lines.append("  [C] TUNNEL PROTOCOLS (MULTI-PORT, IRAN -> FOREIGN)")
+    lines.append("  [C] TUNNEL PROTOCOLS (EXACT BOUND PORT PAIRS + REAL BURSTS)")
 
-    blocked_tunnel_ports = []
-    def render_udp_group(label, key, port_list, allow_oneway=False):
-        lines.append(f"    {label}")
-        for p in port_list:
-            d = res[key].get(str(p), {"sent": 3, "replies": 0, "avg_ms": None})
-            rx = kh_recv[key].get(str(p), 0)
-            is_busy = any(f" {p}/udp busy" in b for b in busy_ports)
-            if is_busy:
-                lines.append(f"      [SKIP] UDP {p:<5} : port already in use on Foreign")
-            elif d["replies"] > 0:
-                lines.append(f"      [PASS] UDP {p:<5} : {d['replies']}/{d['sent']} replies, avg {d['avg_ms']} ms (Foreign rx: {rx}/3)")
-            elif allow_oneway and rx > 0:
-                lines.append(f"      [PASS] UDP {p:<5} : One-way OK! Foreign rx {rx}/3 (usable for GUE DSR)")
-            elif rx > 0:
-                lines.append(f"      [WARN] UDP {p:<5} : Foreign rx {rx}/3, replies dropped (asymmetric/DPI)")
-            else:
-                blocked_tunnel_ports.append(f"{p}/udp")
-                lines.append(f"      [FAIL] UDP {p:<5} : 0/3 received")
-
-    render_udp_group("1) Standard GUE (UDP):", "gue", gue_ports, allow_oneway=True)
-    lines.append("    2) Advanced GUE / udp2raw (TCP):")
-    for p in tcp_ports:
-        d = res["tcp"].get(str(p), {"ok": False, "rtt_ms": None, "hits": 0, "attempts": 2, "err": ""})
-        is_busy = any(f" {p}/tcp busy" in b for b in busy_ports)
-        if is_busy:
-            lines.append(f"      [SKIP] TCP {p:<5} : port already in use on Foreign")
-        elif d["ok"]:
-            lines.append(f"      [PASS] TCP {p:<5} : OK ({d['hits']}/{d['attempts']}), best {d['rtt_ms']} ms")
+    lines.append("    1) Standard GUE (UDP, one-way small + 1200B):")
+    for p in gue_ports:
+        rx_s = kh_recv["gue"].get(str(p), 0)
+        rx_l = kh_recv["gue_l"].get(str(p), 0)
+        if any(f"GUE {p}/udp busy" in b for b in busy_ports):
+            lines.append(f"      [SKIP] UDP {p:<5} : port busy on Foreign")
+        elif rx_s > 0 and rx_l > 0:
+            lines.append(f"      [PASS] UDP {p:<5} : Foreign rx small={rx_s}/3, 1200B={rx_l}/3")
+        elif rx_s > 0:
+            lines.append(f"      [WARN] UDP {p:<5} : small={rx_s}/3 OK, 1200B={rx_l}/3 (MTU/fragmentation risk)")
         else:
-            blocked_tunnel_ports.append(f"{p}/tcp")
+            lines.append(f"      [FAIL] UDP {p:<5} : 0/3 received")
+
+    lines.append("    2) Advanced GUE / udp2raw (TCP + 2KB bulk echo):")
+    for p in tcp_ports:
+        d = res["tcp"].get(str(p), {"ok": False, "bulk_ok": False, "rtt_ms": None, "hits": 0, "attempts": 2, "err": ""})
+        if any(f"AdvGUE {p}/tcp busy" in b for b in busy_ports):
+            lines.append(f"      [SKIP] TCP {p:<5} : port busy on Foreign")
+        elif d["ok"] and d.get("bulk_ok"):
+            lines.append(f"      [PASS] TCP {p:<5} : OK ({d['hits']}/{d['attempts']}) + 2KB bulk OK, best {d['rtt_ms']} ms")
+        elif d["ok"]:
+            lines.append(f"      [WARN] TCP {p:<5} : Ping OK ({d['hits']}/{d['attempts']}), 2KB bulk FAILED")
+        else:
             lines.append(f"      [FAIL] TCP {p:<5} : Failed ({d['err']})")
-    render_udp_group("3) WireGuard DSR (UDP):", "wg", wg_ports, allow_oneway=False)
-    render_udp_group("4) AmneziaWG DSR (UDP):", "awg", awg_ports, allow_oneway=False)
-    ipip_st = "[PASS]" if ipip_ok else "[WARN]"
-    lines.append(f"    5) Bonus Raw IPIP (Proto 4): {ipip_st} {kh_recv['ipip']}/3 received on Foreign")
+
+    def render_pairs(title, plist):
+        lines.append(f"    {title}")
+        if not plist:
+            lines.append("      [SKIP] (requires v3.2 Iran agent)")
+            return
+        for x in plist:
+            kind_lbl = "SYM " if x["ir_p"] == x["kh_p"] else "ASYM"
+            if x.get("skip"):
+                lines.append(f"      [SKIP] {kind_lbl} IR:{x['ir_p']:<5} <-> KH:{x['kh_p']:<5} : {x['err']}")
+                continue
+            ir_rx = pair_rx_stats.get(f"{x['init_tag']}:{x['pair_id']}", 0)
+            detail = f"IR_rx={ir_rx}/3 | KH_hs={x['hs_ok']}/{x['hs_sent']} | Sust={x['sust_ok']}/{x['sust_sent']}"
+            if x["ok"]:
+                lines.append(f"      [PASS] {kind_lbl} IR:{x['ir_p']:<5} <-> KH:{x['kh_p']:<5} : {detail}, avg {x['avg_ms']} ms")
+            elif ir_rx > 0 and x["hs_ok"] == 0:
+                lines.append(f"      [FAIL] {kind_lbl} IR:{x['ir_p']:<5} <-> KH:{x['kh_p']:<5} : {detail} -- IR->KH DROP!")
+            elif x["hs_ok"] >= 1 and x["sust_ok"] < 3:
+                lines.append(f"      [FAIL] {kind_lbl} IR:{x['ir_p']:<5} <-> KH:{x['kh_p']:<5} : {detail} -- STATEFUL DROP!")
+            else:
+                lines.append(f"      [FAIL] {kind_lbl} IR:{x['ir_p']:<5} <-> KH:{x['kh_p']:<5} : {detail}")
+
+    render_pairs("3) WireGuard DSR (bound IR:KH pairs, 148B/92B + sustained 128B):", wg_pair_res)
+    render_pairs("4) AmneziaWG DSR (bound IR:KH pairs, 5 junk + 229B/224B + sustained 128B):", awg_pair_res)
+    lines.append(f"    5) Bonus Raw IPIP (Proto 4): {'[PASS]' if ipip_ok else '[WARN]'} {kh_recv['ipip']}/3 received on Foreign")
 
     lines.append("------------------------------------------------------------------------")
-    lines.append("  [D] VERDICT & RECOMMENDED SETUP")
+    lines.append("  [D] HONEST VERDICT & RECOMMENDED CONFIG")
 
+    blockers = []
     if primary_port is None:
-        lines.append("    ! INCONCLUSIVE: No candidate spoof port passed the non-spoofed CONTROL test.")
-        lines.append("      Upstream firewall is blocking these ports (this does NOT mean uRPF is on).")
-        lines.append("      Re-run Option 1 with custom open ports (e.g. 29444,39444,49444).")
-    elif not tcp_spoof_ok and not udp_spoof_ok:
-        lines.append(f"    X SPOOFING BLOCKED: Control passed on port {primary_port}, but 1.2.3.4 failed both")
-        lines.append("      TCP (SYN / SYN-ACK) and UDP. This Foreign DC likely enforces uRPF/anti-spoof.")
-        lines.append("      Asymmetric DSR cannot work with this Foreign server.")
-    elif not tcp_spoof_ok and udp_spoof_ok:
-        lines.append("    ! PARTIAL SPOOFING: UDP spoof passed, but TCP spoof (SYN / SYN-ACK) failed.")
-        lines.append("      Standard TCP-based VPN DSR will NOT work; only pure-UDP traffic may pass.")
+        blockers.append("No spoof test port passed non-spoofed CONTROL (upstream firewall blocks test ports).")
     else:
-        lines.append("    + FOREIGN DC SPOOFING IS OPEN! (TCP verified with SYN and/or SYN-ACK)")
-        if ecmp_warn:
-            lines.append("    ! ECMP WARNING: Fixed vs varying source-port SYN-ACK counts differed.")
-            lines.append("      Multiple uplinks may drop a fraction of spoofed flows in production.")
-
-        for idx, eip in enumerate(extra_ips):
-            es = spoof_matrix.get(f"ex{idx}_syn", (0, 0))
-            eaf = spoof_matrix.get(f"ex{idx}_sa_fix", (0, 0))
-            eav = spoof_matrix.get(f"ex{idx}_sa_var", (0, 0))
-            if es[0] == 0 and eaf[0] == 0 and eav[0] == 0:
-                lines.append(f"    ! IRAN-SOURCE FILTER WARNING: {eip} got 0 packets through this path!")
-                lines.append("      (Border/upstream likely drops inbound packets with that Iran source range.)")
-            elif eaf[0] >= 3 and eav[0] >= 3:
-                lines.append(f"    + CROSS-DC IRAN SOURCE OK: {eip} arrived cleanly (SYN-ACK fix {fmt_hits(eaf)}, var {fmt_hits(eav)}).")
+        if not syn_ok and not any_sa_ok:
+            blockers.append("External spoof (1.2.3.4) failed both SYN and SYN-ACK (Foreign DC likely enforces uRPF).")
+        elif syn_ok and not any_sa_ok:
+            if ctrl_sa_hits[0] == 0:
+                blockers.append("Even NON-SPOOFED TCP SYN-ACK failed (path drops inbound SYN-ACK packets!).")
             else:
-                lines.append(f"    ! CROSS-DC IRAN SOURCE LOSSY: {eip} partial (SYN-ACK fix {fmt_hits(eaf)}, var {fmt_hits(eav)}).")
+                blockers.append("Spoofed SYN passed, but spoofed SYN-ACK (w/ real opts) FAILED (anti-reflection filter!).")
+        if any_sa_ok and ext_sa_primary[0] == 0:
+            blockers.append(f"SYN-ACK failed specifically on your Xray sport={primary_sp} (switch Xray to an open port!).")
+        if any_sa_ok and not large_ok:
+            blockers.append("Large spoofed TCP PSH+ACK (1200B) failed (MTU/MSS/DPI drop on real data packets!).")
 
-        working_recs = []
-        if best_awg:
-            working_recs.append(("AmneziaWG DSR (Mode 4)", f"UDP {best_awg[3]}", "1280", best_awg[4]))
-        if best_gue:
-            working_recs.append(("Standard GUE (Mode 1)", f"UDP {best_gue[3]}", "1360", best_gue[4]))
-        if best_wg:
-            working_recs.append(("WireGuard DSR (Mode 3)", f"UDP {best_wg[3]}", "1300", best_wg[4]))
-        if best_tcp:
-            working_recs.append(("Advanced GUE / udp2raw (Mode 2)", f"TCP {best_tcp[2]}", "1280", best_tcp[3]))
+    working_recs = []
+    if best_awg:
+        kind_s = "asym" if best_awg["ir_p"] != best_awg["kh_p"] else "sym"
+        working_recs.append(("AmneziaWG DSR (Mode 4)", f"IR:{best_awg['ir_p']} <-> KH:{best_awg['kh_p']} ({kind_s})", "1280", best_awg["avg_ms"]))
+    if best_gue:
+        working_recs.append(("Standard GUE (Mode 1)", f"UDP {best_gue[3]}", "1360", best_gue[4]))
+    if best_wg:
+        kind_s = "asym" if best_wg["ir_p"] != best_wg["kh_p"] else "sym"
+        working_recs.append(("WireGuard DSR (Mode 3)", f"IR:{best_wg['ir_p']} <-> KH:{best_wg['kh_p']} ({kind_s})", "1300", best_wg["avg_ms"]))
+    if best_tcp:
+        lbl = "Advanced GUE / udp2raw (Mode 2)" + ("" if best_tcp[5] else " [WARN: 2KB bulk failed]")
+        working_recs.append((lbl, f"TCP {best_tcp[3]}", "1280", best_tcp[4]))
 
-        if not working_recs:
-            lines.append("    ! Spoofing is OPEN, but NO tunnel port responded from Iran -> Foreign.")
-            lines.append("      Check Foreign cloud firewall or test custom tunnel ports.")
+    if blockers:
+        lines.append("    [FAIL] PRE-FLIGHT FOUND BLOCKER(S):")
+        for b in blockers:
+            lines.append(f"      X {b}")
+    elif not working_recs:
+        lines.append("    [FAIL] Spoofing pre-flight passed, but NO tunnel mode/pair passed burst + sustained checks.")
+    else:
+        lines.append("    [PASS - PRE-FLIGHT ONLY] External spoofing + real-option SYN-ACK + 1200B data + tunnel OK.")
+
+    if awg_sym_fail and awg_asym_ok:
+        lines.append("    * IMPORTANT: AmneziaWG SYMMETRIC (sport==dport) DROPPED, while ASYMMETRIC PASSED!")
+    if wg_sym_fail and wg_asym_ok:
+        lines.append("    * IMPORTANT: WireGuard SYMMETRIC (sport==dport) DROPPED, while ASYMMETRIC PASSED!")
+    if ecmp_warn:
+        lines.append("    ! ECMP WARNING: Fixed vs varying sport SYN-ACK differed -- multi-uplink drops likely!")
+
+    for idx, eip in enumerate(extra_ips):
+        es = spoof_matrix.get(f"ex{idx}_syn", (0, 0))
+        eaf = spoof_matrix.get(f"ex{idx}_sa_fix", (0, 0))
+        eav = spoof_matrix.get(f"ex{idx}_sa_var", (0, 0))
+        epa = spoof_matrix.get(f"ex{idx}_pa_1200", (0, 0))
+        if es[0] == 0 and eaf[0] == 0 and eav[0] == 0:
+            lines.append(f"    ! CROSS-DC BLOCKER: Spoofed source {eip} got 0 packets through!")
+        elif eaf[0] >= 2 and eav[0] >= 3 and epa[0] >= 2:
+            lines.append(f"    + CROSS-DC OK: Spoofed source {eip} passed SYN-ACK (fix/var) + 1200B data.")
         else:
-            if best_awg and not best_wg:
-                lines.append("    * DPI detected on standard WireGuard! Recommended: AmneziaWG DSR (Mode 4).")
-            rec_mode, rec_port, rec_mss, rec_rtt = working_recs[0]
-            rtt_str = f", ~{rec_rtt} ms" if rec_rtt is not None else ""
-            lines.append(f"    * BEST CHOICE   : {rec_mode}  |  Tunnel Port: {rec_port}{rtt_str}  |  MSS: {rec_mss}")
-            if len(working_recs) > 1:
-                alts = ", ".join(f"{m} on {pt}" for m, pt, _, _ in working_recs[1:])
-                lines.append(f"    * Alternatives  : {alts}")
+            lines.append(f"    ! CROSS-DC LOSSY: Spoofed source {eip} had partial loss (fix {fmt_hits(eaf)}, var {fmt_hits(eav)}, 1200B {fmt_hits(epa)}).")
 
-    avoid_list = [f"{p}/tcp(spoof)" for p in blocked_ports]
-    if blocked_tunnel_ports:
-        avoid_list.extend(blocked_tunnel_ports[:10])
-    if avoid_list:
-        lines.append(f"    * Ports to AVOID: {', '.join(avoid_list)}")
+    if working_recs and not blockers:
+        rec_mode, rec_port, rec_mss, rec_rtt = working_recs[0]
+        rtt_str = f", ~{rec_rtt} ms" if rec_rtt is not None else ""
+        lines.append(f"    * BEST CHOICE  : {rec_mode} | {rec_port}{rtt_str} | MSS: {rec_mss}")
+        if len(working_recs) > 1:
+            alts = ", ".join(f"{m} ({pt})" for m, pt, _, _ in working_recs[1:])
+            lines.append(f"    * Alternatives : {alts}")
 
-    if primary_port is not None and tcp_spoof_ok and not extra_ips and nbr_syn[0] == 0 and nbr_sa[0] == 0:
-        lines.append("    * Next step     : After setup, test with a real mobile/home client (Iran /24")
-        lines.append("                      self-test is often dropped by Iran DC LAN uRPF).")
+    if not blockers and working_recs:
+        lines.append("    * REALITY CHECK: A 2-node test CANNOT prove src=" + ir_ip + " returns to real Iran")
+        lines.append("                     client ISPs (self-spoof is dropped as LAND attack). After setup,")
+        lines.append("                     run Menu 5 -> Option 3 (Live End-to-End DSR Canary) from a real")
+        lines.append("                     mobile/home client or 2nd Iran server to CONFIRM!")
+
+    if blocked_ports:
+        lines.append(f"    * Blocked spoof dst port(s): {', '.join(str(p) for p in blocked_ports)}")
 
     lines.append("========================================================================")
 
@@ -3469,6 +4129,377 @@ PYEOF
 
     cleanup_kh_test
     pause_key
+}
+
+# ==============================================================================
+# Live End-to-End DSR Canary Proof (Real Kernel TCP + MSS + Bandwidth Split)
+# ==============================================================================
+
+canary_iran() {
+    printf '\n%s=== LIVE DSR CANARY PROOF -- IRAN SIDE ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    if ! load_config 2>/dev/null; then
+        err "No active configuration found. Set up Iran & Foreign first."
+        pause_key
+        return
+    fi
+    if [[ "$ROLE" != "iran" ]]; then
+        err "This option is for the IRAN server (current role: ${ROLE})."
+        pause_key
+        return
+    fi
+    normalize_tun_ports
+    install_pkgs iptables ip ss
+
+    local tun_dev=""
+    if [[ "$MODE" == "wireguard" ]]; then
+        tun_dev="$WG_IF"
+        if ! wg show "$WG_IF" 2>/dev/null | grep -q "latest handshake"; then
+            warn "No WireGuard handshake detected yet! Fix tunnel handshake first before running Canary."
+        fi
+    elif [[ "$MODE" == "amneziawg" ]]; then
+        tun_dev="$AWG_IF"
+        if ! awg show "$AWG_IF" 2>/dev/null | grep -q "latest handshake"; then
+            warn "No AmneziaWG handshake detected yet! Fix tunnel handshake first before running Canary."
+        fi
+    fi
+
+    local cport="$DEFAULT_CANARY_PORT" inp
+    read -r -p "Temporary Canary TCP port [${cport}]: " inp
+    cport="${inp:-$cport}"
+    valid_port "$cport" || { err "Invalid port."; pause_key; return; }
+    if port_is_listening_tcp "$cport"; then
+        warn "Port ${cport} is already listening locally on Iran; pick an unused port if possible."
+    fi
+
+    local dev="${IFACE:-$(detect_iface)}"
+    _ODIN_CANARY_CLEANED=0
+    _ODIN_CANARY_IR_IP="$IR_IP"
+    _ODIN_CANARY_IPVS_PORT=""
+    trap cleanup_canary INT TERM
+    clean_ipt_by_tag "$CANARY_COMMENT"
+
+    if [[ "$MODE" == "gue" || "$MODE" == "gue_udp2raw" ]]; then
+        install_pkgs ipvsadm
+        _ODIN_CANARY_IPVS_PORT="$cport"
+        iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p tcp --dport "$cport" \
+            -m comment --comment "$CANARY_COMMENT" -j CT --notrack
+        iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$cport" \
+            -m comment --comment "$CANARY_COMMENT" -j CT --notrack
+        iptables -I INPUT 1 -d "$IR_IP" -p tcp --dport "$cport" \
+            -m comment --comment "$CANARY_COMMENT" -j ACCEPT
+        ipvsadm -D -t "${IR_IP}:${cport}" 2>/dev/null || true
+        ipvsadm -A -t "${IR_IP}:${cport}" -s rr
+        ipvsadm -a -t "${IR_IP}:${cport}" -r "${KH_IP}:${cport}" -i --tun-type gue --tun-port "$KH_TUN_PORT" \
+            || { cleanup_canary; err "Failed to add temporary IPVS Canary rule."; pause_key; return; }
+    else
+        iptables -t raw -I PREROUTING 1 -i "$dev" -d "$IR_IP" -p tcp --dport "$cport" \
+            -m comment --comment "$CANARY_COMMENT" -j CT --notrack
+        iptables -t mangle -I PREROUTING 1 -i "$dev" -d "$IR_IP" -p tcp --dport "$cport" \
+            -m comment --comment "$CANARY_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+        iptables -I FORWARD 1 -i "$dev" -o "$tun_dev" -d "$IR_IP" -p tcp --dport "$cport" \
+            -m comment --comment "$CANARY_COMMENT" -j ACCEPT
+    fi
+
+    local rx1 tx1
+    rx1="$(cat "/sys/class/net/${dev}/statistics/rx_bytes")"
+    tx1="$(cat "/sys/class/net/${dev}/statistics/tx_bytes")"
+
+    printf '\n%s================================================================%s\n' "$C_GREEN" "$C_RESET"
+    printf '%sCANARY FORWARDING ACTIVE ON %s:%s%s\n' "$C_BOLD$C_GREEN" "$IR_IP" "$cport" "$C_RESET"
+    printf 'Step 1) On FOREIGN (%s), open Menu 5 -> Option 3 -> 2 (port %s).\n' "$KH_IP" "$cport"
+    printf 'Step 2) From a REAL CLIENT (mobile/home PC) OR a 2nd Iran server (e.g. Odin5),\n'
+    printf '        run this exact command (tests 1x 2MB + 5x 200KB = 3.00 MB across 6 flows):\n\n'
+    printf '%sfor sz in 2048 200 200 200 200 200; do curl -sS -o /dev/null --max-time 15 -w "sz=%%{size_download}B code=%%{http_code} spd=%%{speed_download}B/s\\n" "http://%s:%s/canary?kb=$sz"; done%s\n\n' "$C_BOLD$C_YELLOW" "$IR_IP" "$cport" "$C_RESET"
+    printf '%s(Windows PowerShell alternative: curl.exe -sS -o NUL --max-time 15 -w "%%{size_download}B %%{http_code}\\n" "http://%s:%s/canary?kb=2048")%s\n' "$C_DIM" "$IR_IP" "$cport" "$C_RESET"
+    printf '%s================================================================%s\n\n' "$C_GREEN" "$C_RESET"
+
+    read -r -p "Press Enter AFTER running the client curl command (Ctrl+C to cancel)..." _ || true
+
+    local rx2 tx2
+    rx2="$(cat "/sys/class/net/${dev}/statistics/rx_bytes")"
+    tx2="$(cat "/sys/class/net/${dev}/statistics/tx_bytes")"
+
+    printf '\n--- Canary Counters on IRAN (%s) ---\n' "$dev"
+    local c_in_bytes=0
+    if [[ "$MODE" == "gue" || "$MODE" == "gue_udp2raw" ]]; then
+        ipvsadm -Ln --stats 2>/dev/null | grep -E "Prot|:${cport}\b" || true
+        c_in_bytes="$(iptables -t raw -nvxL PREROUTING 2>/dev/null | awk -v c="$CANARY_COMMENT" '$0 ~ c {print $2; exit}')"
+    else
+        iptables -nvxL FORWARD 2>/dev/null | grep "$CANARY_COMMENT" || true
+        c_in_bytes="$(iptables -nvxL FORWARD 2>/dev/null | awk -v c="$CANARY_COMMENT" '$0 ~ c {print $2; exit}')"
+    fi
+    c_in_bytes="${c_in_bytes:-0}"
+
+    awk -v rx=$((rx2 - rx1)) -v tx=$((tx2 - tx1)) -v cin="$c_in_bytes" 'BEGIN {
+        printf "\n  Canary Client->Iran bytes : %.2f KB\n", cin/1000
+        printf "  Iran NIC delta (all traffic): RX=%.2f MB | TX=%.2f MB | Total=%.2f MB\n", rx/1e6, tx/1e6, (rx+tx)/1e6
+        if (cin > 0 && tx < 600000) {
+            printf "  [PASS - LOOKS ASYMMETRIC] If client received all 3.00 MB, Iran saved ~%.1f%%!\n", (1 - (tx/3000000))*100
+        } else if (cin == 0) {
+            printf "  [FAIL] 0 client bytes matched Canary rule on port! Check client IP/port.\n"
+        } else {
+            printf "  [WARN] Iran TX was %.2f MB (check if background traffic ran during test).\n", tx/1e6
+        }
+    }'
+
+    cleanup_canary
+    pause_key
+}
+
+canary_foreign() {
+    printf '\n%s=== LIVE DSR CANARY PROOF -- FOREIGN HTTP SERVER ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    if ! load_config 2>/dev/null; then
+        err "No active configuration found. Set up Iran & Foreign first."
+        pause_key
+        return
+    fi
+    if [[ "$ROLE" != "foreign" ]]; then
+        err "This option is for the FOREIGN server (current role: ${ROLE})."
+        pause_key
+        return
+    fi
+    normalize_tun_ports
+    install_pkgs python3 tcpdump iptables ip
+
+    # Pre-check critical Foreign invariants before running Canary
+    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" ]]; then
+        if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+            err "CRITICAL TRAP: '0: from all lookup local' is still present on Foreign!"
+            err "Run: sudo ip -4 rule del pref 0 lookup local"
+            pause_key
+            return
+        fi
+    fi
+    if ! ip addr show dev lo 2>/dev/null | grep -qw "${IR_IP}/32"; then
+        err "VIP ${IR_IP}/32 is NOT bound on lo! Re-run Option 2 or Option 8."
+        pause_key
+        return
+    fi
+
+    local cport="$DEFAULT_CANARY_PORT" inp
+    read -r -p "Temporary Canary TCP port [${cport}]: " inp
+    cport="${inp:-$cport}"
+    valid_port "$cport" || { err "Invalid port."; pause_key; return; }
+
+    local decaps_if="tunl0"
+    if [[ "$MODE" == "wireguard" ]]; then decaps_if="$WG_IF"; fi
+    if [[ "$MODE" == "amneziawg" ]]; then decaps_if="$AWG_IF"; fi
+    local dev="${IFACE:-$(detect_iface)}"
+
+    _ODIN_CANARY_CLEANED=0
+    _ODIN_CANARY_IPVS_PORT=""
+    trap cleanup_canary INT TERM
+    clean_ipt_by_tag "$CANARY_COMMENT"
+
+    iptables -I INPUT 1 -i "$decaps_if" -p tcp --dport "$cport" \
+        -m comment --comment "$CANARY_COMMENT" -j ACCEPT
+
+    printf '\n%sCanary HTTP server listening on 0.0.0.0:%s (VIP %s on lo, MSS %s).%s\n' "$C_GREEN" "$cport" "$IR_IP" "$MSS" "$C_RESET"
+    printf 'Run the curl command from your client/Odin5 now, then press Ctrl+C here to see the exact packet verdict.\n\n'
+
+    python3 - "$dev" "$decaps_if" "$IR_IP" "$cport" <<'PYEOF' || true
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+import re
+import subprocess
+import sys
+import threading
+
+ext_if = sys.argv[1]
+tun_if = sys.argv[2]
+ir_ip = sys.argv[3]
+cport = int(sys.argv[4])
+
+stats = {
+    "tun_syn": 0,
+    "tun_ack_or_get": 0,
+    "ext_synack": 0,
+    "ext_data_pkts": 0,
+    "ext_data_bytes": 0,
+    "http_requests": 0,
+    "http_bytes_written": 0,
+    "http_errors": 0,
+}
+lock = threading.Lock()
+stop_ev = threading.Event()
+procs = []
+
+def sniff(iface, bpf, label):
+    try:
+        p = subprocess.Popen(
+            ["tcpdump", "-l", "-nn", "-i", iface, bpf],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+        )
+        procs.append(p)
+    except Exception:
+        return
+    pat = re.compile(r"Flags\s+\[([^\]]+)\](?:.*?\blength\s+(\d+))?")
+    assert p.stdout is not None
+    for line in p.stdout:
+        if stop_ev.is_set():
+            break
+        m = pat.search(line)
+        if not m:
+            continue
+        flags = m.group(1)
+        plen = int(m.group(2)) if m.group(2) else 0
+        with lock:
+            if label == "tun":
+                if "S" in flags and "." not in flags:
+                    stats["tun_syn"] += 1
+                elif "." in flags and (plen > 0 or "P" in flags):
+                    stats["tun_ack_or_get"] += 1
+            else:
+                if "S" in flags and "." in flags:
+                    stats["ext_synack"] += 1
+                elif plen > 0:
+                    stats["ext_data_pkts"] += 1
+                    stats["ext_data_bytes"] += plen
+
+class CanaryHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        try:
+            kb = int(qs.get("kb", ["2048"])[0])
+        except Exception:
+            kb = 2048
+        kb = max(1, min(kb, 20480))
+        total = kb * 1024
+        with lock:
+            stats["http_requests"] += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            chunk = b"O" * 32768
+            rem = total
+            while rem > 0:
+                n = min(rem, len(chunk))
+                self.wfile.write(chunk[:n])
+                rem -= n
+                with lock:
+                    stats["http_bytes_written"] += n
+            self.wfile.flush()
+            print(f"[INFO] Served {kb} KB to {self.client_address[0]}:{self.client_address[1]}", flush=True)
+        except Exception as e:
+            with lock:
+                stats["http_errors"] += 1
+            print(f"[WARN] Transfer interrupted to {self.client_address[0]}: {e}", flush=True)
+
+threading.Thread(target=sniff, args=(tun_if, f"tcp and dst host {ir_ip} and dst port {cport}", "tun"), daemon=True).start()
+threading.Thread(target=sniff, args=(ext_if, f"tcp and src host {ir_ip} and src port {cport}", "ext"), daemon=True).start()
+
+httpd = ThreadingHTTPServer(("0.0.0.0", cport), CanaryHandler)
+httpd.timeout = 0.5
+
+try:
+    while True:
+        httpd.handle_request()
+except KeyboardInterrupt:
+    pass
+finally:
+    stop_ev.set()
+    httpd.server_close()
+    for p in procs:
+        try:
+            p.terminate()
+            p.wait(timeout=1.5)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    print("\n========================================================================", flush=True)
+    print("  FOREIGN DSR CANARY VERDICT", flush=True)
+    print("========================================================================", flush=True)
+    print(f"  Tunnel RX SYN packets          : {stats['tun_syn']}", flush=True)
+    print(f"  Tunnel RX HTTP GET/data pkts   : {stats['tun_ack_or_get']}", flush=True)
+    print(f"  eth0 TX spoofed SYN-ACK        : {stats['ext_synack']}", flush=True)
+    print(f"  eth0 TX spoofed data packets   : {stats['ext_data_pkts']} ({stats['ext_data_bytes']/1e6:.2f} MB)", flush=True)
+    print(f"  HTTP requests served / errors  : {stats['http_requests']} / {stats['http_errors']}", flush=True)
+    print("------------------------------------------------------------------------", flush=True)
+    if stats["tun_syn"] == 0:
+        print("  [FAIL] NO SYN arrived through tunnel. Check Iran forwarding & tunnel health.", flush=True)
+    elif stats["ext_synack"] == 0:
+        print("  [FAIL] SYN arrived on tunnel, but NO spoofed SYN-ACK left eth0.", flush=True)
+        print("         Check VIP on lo, iptables INPUT -i " + tun_if + ", and rule 0 removal.", flush=True)
+    elif stats["http_requests"] == 0:
+        print("  [FAIL] Spoofed SYN-ACK left eth0, but client NEVER completed TCP handshake!", flush=True)
+        print("         Return path blocked (ISP/BCP38/src=" + ir_ip + " filter, SYN-ACK filter, or tx offload).", flush=True)
+    elif stats["http_errors"] > 0:
+        print("  [WARN] Handshake succeeded, but stream(s) errored mid-transfer (MTU/MSS/ECMP drop?).", flush=True)
+    else:
+        print("  [PASS] TRUE END-TO-END DSR CONFIRMED! Real TCP handshake + data exited eth0", flush=True)
+        print(f"         directly with spoofed src={ir_ip}.", flush=True)
+    print("========================================================================", flush=True)
+PYEOF
+
+    cleanup_canary
+    pause_key
+}
+
+canary_client() {
+    printf '\n%s=== LIVE DSR CANARY PROOF -- WITNESS / CLIENT RUNNER ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    install_pkgs curl
+    local ir_t cport
+    prompt_ipv4 "Target Iran Server Public IPv4 (VIP)" "${IR_IP:-}" ir_t
+    read -r -p "Canary TCP port [${DEFAULT_CANARY_PORT}]: " cport
+    cport="${cport:-$DEFAULT_CANARY_PORT}"
+    valid_port "$cport" || { err "Invalid port."; pause_key; return; }
+
+    local passed=0 total=6 sz out code bytes spd
+    printf '\nRunning 6 real HTTP flows against http://%s:%s/canary ...\n\n' "$ir_t" "$cport"
+    for sz in 2048 200 200 200 200 200; do
+        out="$(curl -sS -o /dev/null --connect-timeout 6 --max-time 15 -w "%{http_code} %{size_download} %{speed_download}" "http://${ir_t}:${cport}/canary?kb=${sz}" 2>&1 || true)"
+        code="$(printf '%s' "$out" | awk '{print $1}')"
+        bytes="$(printf '%s' "$out" | awk '{print $2}')"
+        spd="$(printf '%s' "$out" | awk '{print $3}')"
+        local expected=$(( sz * 1024 ))
+        if [[ "$code" == "200" && "$bytes" == "$expected" ]]; then
+            printf '  %s[PASS]%s %4d KB -> HTTP 200, %s B, %s B/s\n' "$C_GREEN" "$C_RESET" "$sz" "$bytes" "$spd"
+            passed=$((passed + 1))
+        else
+            printf '  %s[FAIL]%s %4d KB -> %s\n' "$C_RED" "$C_RESET" "$sz" "$out"
+        fi
+    done
+
+    printf '\n--- Witness Summary: %d/%d flows passed ---\n' "$passed" "$total"
+    if (( passed == total )); then
+        printf '%s[PASS] Full end-to-end DSR HTTP transfer succeeded across all 6 flows!%s\n' "$C_GREEN" "$C_RESET"
+    elif (( passed > 0 )); then
+        printf '%s[WARN] Partial flow success (%d/%d) -- check ECMP multi-uplink drops or MTU/MSS!%s\n' "$C_YELLOW" "$passed" "$total" "$C_RESET"
+    else
+        printf '%s[FAIL] 0/%d flows succeeded! Check Foreign Canary verdict to see exact drop layer.%s\n' "$C_RED" "$total" "$C_RESET"
+    fi
+    pause_key
+}
+
+canary_menu() {
+    while true; do
+        printf '\n%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
+        printf '%s|         LIVE END-TO-END DSR CANARY PROOF (NO XRAY NEEDED)    |%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+        printf '%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
+        printf '  1) Start Canary on IRAN     (Temp forwarding + NIC delta)\n'
+        printf '  2) Start Canary on FOREIGN  (Real kernel HTTP + eth0 verdict)\n'
+        printf '  3) Run Canary CLIENT        (On 2nd Iran server like Odin5)\n'
+        printf '  0) Back\n'
+        local ch
+        read -r -p "Choose [0-3]: " ch
+        case "$ch" in
+            1) canary_iran ;;
+            2) canary_foreign ;;
+            3) canary_client ;;
+            0) return ;;
+            *) err "Invalid selection." ;;
+        esac
+    done
 }
 
 # ==============================================================================
@@ -3510,7 +4541,7 @@ test_spoofing_manual() {
             ;;
         2)
             install_pkgs hping3
-            local tport target_ip src_ip
+            local tport target_ip src_ip sport_arg=""
             read -r -p "Target Iran IP to send spoofed packets to [${IR_IP}]: " target_ip
             target_ip="${target_ip:-$IR_IP}"
             valid_ipv4 "$target_ip" || { err "Invalid target IP."; pause_key; return; }
@@ -3539,9 +4570,15 @@ test_spoofing_manual() {
                 warn "Source IP equals Target IP! Routers drop this as a LAND attack. Use a 2nd Iran server as Target."
             fi
 
+            read -r -p "Optional fixed source port (e.g. 45454, Enter for random): " sport_arg
+            local -a sp_flags=()
+            if [[ -n "$sport_arg" ]] && valid_port "$sport_arg"; then
+                sp_flags=(-k -s "$sport_arg")
+            fi
+
             log "Sending 3 SYN + 3 SYN-ACK packets: ${src_ip} -> ${target_ip}:${tport} (1s spacing)..."
-            hping3 -S -p "$tport" -a "$src_ip" -c 3 -i 1 "$target_ip" >/dev/null 2>&1 || true
-            hping3 -S -A -p "$tport" -a "$src_ip" -c 3 -i 1 "$target_ip" >/dev/null 2>&1 || true
+            hping3 -S "${sp_flags[@]}" -p "$tport" -a "$src_ip" -c 3 -i 1 "$target_ip" >/dev/null 2>&1 || true
+            hping3 -S -A "${sp_flags[@]}" -p "$tport" -a "$src_ip" -c 3 -i 1 "$target_ip" >/dev/null 2>&1 || true
             printf '\nCheck the RECEIVER terminal on %s to verify if %s arrived.\n' "$target_ip" "$src_ip"
             pause_key
             ;;
@@ -3550,19 +4587,21 @@ test_spoofing_manual() {
 }
 
 test_active_health() {
-    printf '\n%s=== ACTIVE TUNNEL HEALTH & DSR VERIFICATION ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    printf '\n%s=== ACTIVE TUNNEL HEALTH & TRAP AUDIT ===%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
     if ! load_config 2>/dev/null; then
         err "No active configuration found at ${CONF_FILE}."
         pause_key
         return
     fi
+    normalize_tun_ports
+    local dev="${IFACE:-$(detect_iface)}"
 
-    printf 'Role: %s | Mode: %s | %s -> %s | Ports: %s (%s)\n\n' \
-        "$ROLE" "$(mode_label "$MODE")" "$IR_IP" "$KH_IP" "$PORTS" "$PROTO"
+    printf 'Role: %s | Mode: %s | %s -> %s\n' "$ROLE" "$(mode_label "$MODE")" "$IR_IP" "$KH_IP"
+    printf 'Tun Ports: Iran=%s <-> Foreign=%s | Ports: %s (%s)\n\n' "$IR_TUN_PORT" "$KH_TUN_PORT" "$PORTS" "$PROTO"
 
     case "$MODE" in
         wireguard|amneziawg)
-            local tool tun_dev peer_tun_ip
+            local tool tun_dev peer_tun_ip hs_epoch now_epoch hs_age
             if [[ "$MODE" == "wireguard" ]]; then
                 tool="wg"; tun_dev="$WG_IF"
             else
@@ -3573,6 +4612,19 @@ test_active_health() {
             if ip link show dev "$tun_dev" >/dev/null 2>&1; then
                 printf '%s[PASS]%s Interface %s is UP\n' "$C_GREEN" "$C_RESET" "$tun_dev"
                 "$tool" show "$tun_dev" || true
+                hs_epoch="$("$tool" show "$tun_dev" latest-handshakes 2>/dev/null | awk '{print $2}' | head -n 1 || echo 0)"
+                hs_epoch="${hs_epoch:-0}"
+                now_epoch="$(date +%s)"
+                if (( hs_epoch == 0 )); then
+                    printf '%s[FAIL]%s No handshake completed yet!\n' "$C_RED" "$C_RESET"
+                else
+                    hs_age=$(( now_epoch - hs_epoch ))
+                    if (( hs_age <= 180 )); then
+                        printf '%s[PASS]%s Latest handshake is fresh (%ds ago)\n' "$C_GREEN" "$C_RESET" "$hs_age"
+                    else
+                        printf '%s[WARN]%s Latest handshake is stale (%ds ago)\n' "$C_YELLOW" "$C_RESET" "$hs_age"
+                    fi
+                fi
             else
                 printf '%s[FAIL]%s Interface %s is DOWN\n' "$C_RED" "$C_RESET" "$tun_dev"
             fi
@@ -3581,7 +4633,7 @@ test_active_health() {
             if ping -c 3 -W 2 "$peer_tun_ip" >/dev/null 2>&1; then
                 printf '%s[PASS]%s Encrypted tunnel connectivity OK (ping %s succeeded!)\n' "$C_GREEN" "$C_RESET" "$peer_tun_ip"
             else
-                printf '%s[FAIL]%s Cannot ping %s through tunnel. Check firewall UDP %s on both servers.\n' "$C_RED" "$C_RESET" "$peer_tun_ip" "$TUN_PORT"
+                printf '%s[FAIL]%s Cannot ping %s through tunnel (check IR:%s <-> KH:%s).\n' "$C_RED" "$C_RESET" "$peer_tun_ip" "$IR_TUN_PORT" "$KH_TUN_PORT"
             fi
             ;;
 
@@ -3611,14 +4663,48 @@ test_active_health() {
     esac
 
     if [[ "$ROLE" == "foreign" ]]; then
-        printf '\nForeign DSR Checks:\n'
+        printf '\nForeign DSR & Trap Audit:\n'
         if ip addr show dev lo | grep -qw "${IR_IP}/32"; then
             printf '%s[PASS]%s VIP %s/32 is bound on lo\n' "$C_GREEN" "$C_RESET" "$IR_IP"
         else
             printf '%s[FAIL]%s VIP %s/32 is MISSING on lo\n' "$C_RED" "$C_RESET" "$IR_IP"
         fi
-        printf 'Policy routing rules:\n'
-        ip -4 rule show | head -n 6
+
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" ]]; then
+            if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+                printf '%s[FAIL]%s Rule 0 (lookup local) is STILL PRESENT! Run: sudo ip -4 rule del pref 0 lookup local\n' "$C_RED" "$C_RESET"
+            else
+                printf '%s[PASS]%s Rule 0 removed (local table moved after policy rules)\n' "$C_GREEN" "$C_RESET"
+            fi
+            local rget
+            rget="$(ip -4 route get "$IR_IP" mark "$MARK_KH_OUT" 2>/dev/null | head -n 1 || true)"
+            if echo "$rget" | grep -q "dev ${dev}" && echo "$rget" | grep -q "src ${KH_IP}"; then
+                printf '%s[PASS]%s Marked bypass route OK: %s\n' "$C_GREEN" "$C_RESET" "$rget"
+            else
+                printf '%s[FAIL]%s Marked bypass route wrong: %s\n' "$C_RED" "$C_RESET" "${rget:-empty}"
+            fi
+        fi
+
+        local rpa rp0 ala al0
+        rpa="$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo ?)"
+        rp0="$(sysctl -n "net.ipv4.conf.${dev}.rp_filter" 2>/dev/null || echo ?)"
+        ala="$(sysctl -n net.ipv4.conf.all.accept_local 2>/dev/null || echo ?)"
+        al0="$(sysctl -n "net.ipv4.conf.${dev}.accept_local" 2>/dev/null || echo ?)"
+        if [[ "$rpa" == "0" && "$rp0" == "0" && "$ala" == "1" && "$al0" == "1" ]]; then
+            printf '%s[PASS]%s sysctl OK (rp_filter=0/0, accept_local=1/1)\n' "$C_GREEN" "$C_RESET"
+        else
+            printf '%s[FAIL]%s sysctl mismatch (rp_filter all=%s %s=%s, accept_local all=%s %s=%s)\n' "$C_RED" "$C_RESET" "$rpa" "$dev" "$rp0" "$ala" "$dev" "$al0"
+        fi
+
+        local off_info
+        off_info="$(check_offload_status "$dev")"
+        if [[ -n "$off_info" ]]; then
+            printf 'NIC Offload (%s):\n' "$dev"
+            printf '%s\n' "$off_info" | sed 's/^/  /'
+        fi
+
+        printf '\nPolicy routing rules:\n'
+        ip -4 rule show | head -n 8
         printf '\nInbound listener check:\n'
         check_foreign_listeners
     else
@@ -3680,8 +4766,8 @@ test_tcpdump_helper() {
             ;;
         2)
             local cap_if="tunl0"
-            [[ "$MODE" == "wireguard" ]] && cap_if="$WG_IF"
-            [[ "$MODE" == "amneziawg" ]] && cap_if="$AWG_IF"
+            if [[ "$MODE" == "wireguard" ]]; then cap_if="$WG_IF"; fi
+            if [[ "$MODE" == "amneziawg" ]]; then cap_if="$AWG_IF"; fi
             log "Capturing on ${cap_if} port ${first_port} (Ctrl+C to stop)..."
             tcpdump -ni "$cap_if" "port ${first_port}" || true
             ;;
@@ -3703,22 +4789,24 @@ testing_menu() {
         printf '\n%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
         printf '%s|                  TESTING & DIAGNOSTICS MENU                  |%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
         printf '%s+--------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
-        printf '  %s1) Auto Token Test v2 -- Start on IRAN   (Generates ODINT2 Token)%s\n' "$C_GREEN" "$C_RESET"
-        printf '  %s2) Auto Token Test v2 -- Run on FOREIGN  (Multi-Port / Multi-Vector)%s\n' "$C_GREEN" "$C_RESET"
-        printf '  3) Active Tunnel Health & DSR Verification\n'
-        printf '  4) Live Bandwidth Split Measurement (RX/TX Delta)\n'
-        printf '  5) Manual IP Spoofing Test (e.g. with 2nd Iran Server)\n'
-        printf '  6) Packet Capture Helper (tcpdump)\n'
+        printf '  %s1) Pre-Flight Test v3 -- Start on IRAN   (Generates ODINT3)%s\n' "$C_GREEN" "$C_RESET"
+        printf '  %s2) Pre-Flight Test v3 -- Run on FOREIGN  (Real Bursts & Pairs)%s\n' "$C_GREEN" "$C_RESET"
+        printf '  %s3) Live End-to-End DSR Canary Proof      (REAL HTTP + %% Saved)%s\n' "$C_YELLOW" "$C_RESET"
+        printf '  4) Active Tunnel Health & Trap Audit\n'
+        printf '  5) Live Bandwidth Split Measurement (RX/TX Delta)\n'
+        printf '  6) Manual IP Spoofing Test (hping3 / tcpdump)\n'
+        printf '  7) Packet Capture Helper (tcpdump)\n'
         printf '  0) Back to Main Menu\n'
         local choice
-        read -r -p "Select test [0-6]: " choice
+        read -r -p "Select test [0-7]: " choice
         case "$choice" in
             1) token_test_iran ;;
             2) token_test_foreign ;;
-            3) test_active_health ;;
-            4) test_bandwidth_split ;;
-            5) test_spoofing_manual ;;
-            6) test_tcpdump_helper ;;
+            3) canary_menu ;;
+            4) test_active_health ;;
+            5) test_bandwidth_split ;;
+            6) test_spoofing_manual ;;
+            7) test_tcpdump_helper ;;
             0) return ;;
             *) err "Invalid selection." ;;
         esac
@@ -3740,7 +4828,7 @@ show_detailed_status() {
     printf 'Iran IP:   %s\n' "$IR_IP"
     printf 'Foreign:   %s\n' "$KH_IP"
     printf 'Ports:     %s (%s)\n' "$PORTS" "$PROTO"
-    printf 'Tun Port:  %s | MSS: %s | NIC: %s\n' "$TUN_PORT" "$MSS" "$IFACE"
+    printf 'Tun Ports: Iran=%s <-> Foreign=%s | MSS: %s | NIC: %s\n' "$IR_TUN_PORT" "$KH_TUN_PORT" "$MSS" "$IFACE"
     printf 'Proxy:     %s (%s)\n' "$PROXY_MODE" "$(mask_proxy_url "$FALLBACK_PROXY")"
     if [[ "$MODE" == "gue_udp2raw" ]]; then printf 'FakeTCP:   %s\n' "$RAW_PORT"; fi
 
@@ -3823,7 +4911,7 @@ main_menu() {
         printf '   2) Setup / Reconfigure FOREIGN Server (Exit / Real Server)\n'
         printf '   3) Show Foreign Setup Token (ODIN1:...)\n'
         printf '   4) Add / Change Inbound Ports\n'
-        printf '   5) Testing & Diagnostics Menu (Auto Token Test v2 / Health / BW)\n'
+        printf '   5) Testing & Diagnostics (Pre-Flight v3 / DSR Canary / Audit)\n'
         printf '   6) Fallback Proxy Settings & Connectivity Test\n'
         printf '   7) Show Detailed Status & Counters\n'
         printf '   8) Restart Tunnel Service\n'
