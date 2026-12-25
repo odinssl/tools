@@ -25,7 +25,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="3.3.0"
+APP_VERSION="3.3.1"
 
 CONF_FILE="/etc/odin-tunnel.conf"
 STATE_DIR="/var/lib/odin-tunnel"
@@ -39,6 +39,8 @@ SERVICE_FILE="/etc/systemd/system/odin-tunnel.service"
 UDP2RAW_SERVICE="/etc/systemd/system/odin-udp2raw.service"
 UDP2RAW_BIN="/usr/local/bin/udp2raw"
 UDP2RAW_URL="https://github.com/wangyu-/udp2raw/releases/download/20230206.0/udp2raw_binaries.tar.gz"
+DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/odinssl/tools/main/odintunnel.sh"
+ODIN_SCRIPT_URL="${ODIN_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 
 # Default fallback proxy (mixed HTTP/SOCKS5). Override via env ODIN_PROXY or Menu Option 6.
 # IMPORTANT: If publishing this script to a PUBLIC GitHub repo, clear this value first.
@@ -2126,32 +2128,42 @@ check_foreign_listeners() {
 
 self_install_cli() {
     local quiet="${1:-0}"
+    local force_download="${2:-0}"
     local self_path=""
     if [[ -e "$0" ]]; then
         self_path="$(readlink -f "$0" 2>/dev/null || true)"
     fi
 
-    if [[ -n "$self_path" && -f "$self_path" && -s "$self_path" && "$self_path" != /dev/fd/* && "$self_path" != /proc/* ]]; then
+    if [[ "$force_download" != "1" && -n "$self_path" && -f "$self_path" && -s "$self_path" && "$self_path" != /dev/fd/* && "$self_path" != /proc/* ]]; then
         mkdir -p "$(dirname "$INSTALL_BIN")"
         if [[ "$self_path" != "$INSTALL_BIN" ]]; then
             if [[ ! -f "$INSTALL_BIN" ]] || ! cmp -s "$self_path" "$INSTALL_BIN" 2>/dev/null; then
                 cp -f "$self_path" "$INSTALL_BIN"
                 chmod 755 "$INSTALL_BIN"
                 if [[ "$quiet" != "1" ]]; then
-                    log "Installed Odin Tunnel v${APP_VERSION} to ${INSTALL_BIN}"
+                    log "Installed Odin Tunnel v${APP_VERSION} to ${INSTALL_BIN} (CLI: odin-tunnel)"
                 fi
             fi
         else
             chmod 755 "$INSTALL_BIN" 2>/dev/null || true
         fi
-    elif [[ -n "${ODIN_SCRIPT_URL:-}" && ! -x "$INSTALL_BIN" ]]; then
+    elif [[ -n "${ODIN_SCRIPT_URL:-}" ]]; then
         mkdir -p "$(dirname "$INSTALL_BIN")"
-        if smart_curl -fsSL "$ODIN_SCRIPT_URL" -o "$INSTALL_BIN" 2>/dev/null; then
-            chmod 755 "$INSTALL_BIN"
-            if [[ "$quiet" != "1" ]]; then
-                log "Downloaded & installed Odin Tunnel to ${INSTALL_BIN}"
+        local tmpf
+        tmpf="$(mktemp)"
+        if smart_curl -fsSL -H "Cache-Control: no-cache" "$ODIN_SCRIPT_URL" -o "$tmpf" 2>/dev/null             && [[ -s "$tmpf" ]]             && head -n 1 "$tmpf" | grep -q '^#!/usr/bin/env bash'             && bash -n "$tmpf" 2>/dev/null; then
+            if [[ "$force_download" == "1" || ! -f "$INSTALL_BIN" ]] || ! cmp -s "$tmpf" "$INSTALL_BIN" 2>/dev/null; then
+                install -m 755 "$tmpf" "$INSTALL_BIN"
+                if [[ "$quiet" != "1" ]]; then
+                    log "Downloaded & installed Odin Tunnel to ${INSTALL_BIN} (CLI: odin-tunnel)"
+                fi
+            elif [[ "$force_download" == "1" && "$quiet" != "1" ]]; then
+                log "Odin Tunnel at ${INSTALL_BIN} is already up to date."
             fi
+        elif [[ ! -x "$INSTALL_BIN" && "$quiet" != "1" ]]; then
+            warn "Auto-download from ${ODIN_SCRIPT_URL} failed; save script to ${INSTALL_BIN} manually for reboot persistence."
         fi
+        rm -f "$tmpf"
     elif [[ ! -x "$INSTALL_BIN" && "$quiet" != "1" ]]; then
         warn "Running from a pipe/process substitution; save script to ${INSTALL_BIN} once to enable global 'odin-tunnel' command & reboot persistence."
     fi
@@ -3523,7 +3535,7 @@ token_test_foreign() {
     clean_ipt_by_tag "$TEST_COMMENT"
     open_test_port_rules_foreign
 
-    printf '\nRunning Odin Tunnel v3.3.0 realistic pre-flight diagnostics...\n\n'
+    printf '\nRunning Odin Tunnel v3.3.1 realistic pre-flight diagnostics...\n\n'
 
     python3 - "$APP_VERSION" "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_SPORT_PROBE" "$T_P_GUE" "$T_WG_PAIRS" "$T_AWG_PAIRS" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" "$loc_rule0" "$loc_offload" <<'PYEOF' || true
 import json
@@ -5330,6 +5342,7 @@ ${APP_NAME} v${APP_VERSION}
 Usage:
   sudo odin-tunnel              Open interactive setup & testing menu
   sudo odin-tunnel install      Self-install to /usr/local/sbin & create CLI links
+  sudo odin-tunnel update       Download latest version from GitHub & update CLI
   sudo odin-tunnel apply        Apply saved configuration + high-traffic tuning
   sudo odin-tunnel tune         Apply high-traffic kernel/NIC tuning only
   sudo odin-tunnel fix-rule0    Verify removal of priority-0 local lookup rule
@@ -5355,6 +5368,11 @@ main() {
             require_root
             self_install_cli 0
             log "Ready! Run: sudo odin-tunnel"
+            ;;
+        update)
+            require_root
+            self_install_cli 0 1
+            log "Update complete! Run: sudo odin-tunnel"
             ;;
         menu)
             require_root
