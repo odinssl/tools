@@ -26,7 +26,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.0.2"
+APP_VERSION="4.1.0"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -35,6 +35,8 @@ GLOBAL_CONF="${CONF_DIR}/global.conf"
 CONF_FILE=""
 STATE_DIR="/var/lib/odin-tunnel"
 SYSCTL_BAK="${STATE_DIR}/orig.sysctl"
+DEPS_STAMP="${STATE_DIR}/deps.ready"
+PREFLIGHT_LOG="${STATE_DIR}/last-preflight.log"
 INSTALL_BIN="/usr/local/sbin/odin-tunnel.sh"
 CLI_LINK_1="/usr/local/bin/odin-tunnel"
 CLI_LINK_2="/usr/local/bin/odintunnel"
@@ -1839,6 +1841,82 @@ ensure_amneziawg() {
     fi
 
     log "AmneziaWG installed and kernel module loaded!"
+    return 0
+}
+
+install_all_prerequisites() {
+    local force="${1:-0}"
+    mkdir -p "$STATE_DIR"
+
+    if [[ "$force" != "1" && -f "$DEPS_STAMP" ]]; then
+        return 0
+    fi
+
+    load_global_prefs
+    printf '\n%s=== ODIN TUNNEL v%s -- INSTALLING ALL PREREQUISITES ===%s\n' "$C_BOLD$C_CYAN" "$APP_VERSION" "$C_RESET"
+    log "Preparing all packages and binaries upfront (Base, GUE, udp2raw, WireGuard, AmneziaWG)..."
+
+    # Unstick any prior broken amneziawg-dkms dpkg state before running apt
+    awg_fix_dpkg_if_needed || true
+
+    # Step 1: Core + Diagnostic + GUE + WireGuard packages in one batch
+    log "[1/3] Checking core system, diagnostic, GUE & WireGuard packages..."
+    local -a base_cmds=(ip ss iptables ipvsadm ethtool curl tar python3 tcpdump hping3 wg)
+    local -a missing_cmds=()
+    local c
+    for c in "${base_cmds[@]}"; do
+        if ! command -v "$c" >/dev/null 2>&1; then
+            missing_cmds+=("$c")
+        fi
+    done
+    if (( ${#missing_cmds[@]} > 0 )); then
+        install_pkgs "${missing_cmds[@]}" || warn "Some base packages failed to install; continuing..."
+    else
+        log "All base, diagnostic, GUE & WireGuard packages are already installed."
+    fi
+
+    # Step 2: udp2raw binary for Mode 2 (Advanced GUE)
+    log "[2/3] Checking udp2raw binary (Mode 2: Advanced GUE)..."
+    if ! ensure_udp2raw; then
+        warn "udp2raw download failed (Mode 2 will retry when selected)."
+    fi
+
+    # Step 3: Fast single-kernel AmneziaWG for Mode 4 (never hangs on initramfs/unbooted kernels)
+    log "[3/3] Checking AmneziaWG (Mode 4: fast single-kernel build)..."
+    if ! ensure_amneziawg; then
+        warn "AmneziaWG setup could not complete on this kernel (Modes 1, 2 & 3 remain fully usable)."
+    fi
+
+    # Summary table
+    printf '\n%s--- PREREQUISITES READY SUMMARY ---%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
+    if command -v ip >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1 && command -v ethtool >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v tcpdump >/dev/null 2>&1; then
+        printf '  %s[OK]%s   Base & Diagnostics (ip, iptables, ethtool, python3, tcpdump, hping3)\n' "$C_GREEN" "$C_RESET"
+    else
+        printf '  %s[WARN]%s Base & Diagnostics (some tools missing)\n' "$C_YELLOW" "$C_RESET"
+    fi
+    if command -v ipvsadm >/dev/null 2>&1; then
+        printf '  %s[OK]%s   Mode 1: Standard GUE (ipvsadm)\n' "$C_GREEN" "$C_RESET"
+    else
+        printf '  %s[WARN]%s Mode 1: Standard GUE (ipvsadm missing)\n' "$C_YELLOW" "$C_RESET"
+    fi
+    if [[ -x "$UDP2RAW_BIN" ]] || command -v udp2raw >/dev/null 2>&1; then
+        printf '  %s[OK]%s   Mode 2: Advanced GUE (udp2raw)\n' "$C_GREEN" "$C_RESET"
+    else
+        printf '  %s[WARN]%s Mode 2: Advanced GUE (udp2raw missing)\n' "$C_YELLOW" "$C_RESET"
+    fi
+    if command -v wg >/dev/null 2>&1 && (modprobe wireguard 2>/dev/null || true); then
+        printf '  %s[OK]%s   Mode 3: WireGuard DSR (wg)\n' "$C_GREEN" "$C_RESET"
+    else
+        printf '  %s[WARN]%s Mode 3: WireGuard DSR (wg missing)\n' "$C_YELLOW" "$C_RESET"
+    fi
+    if command -v awg >/dev/null 2>&1 && (modprobe amneziawg 2>/dev/null || command -v amneziawg-go >/dev/null 2>&1); then
+        printf '  %s[OK]%s   Mode 4: AmneziaWG DSR (awg + module)\n' "$C_GREEN" "$C_RESET"
+    else
+        printf '  %s[WARN]%s Mode 4: AmneziaWG DSR (unavailable on this kernel -- use Mode 1/2/3)\n' "$C_YELLOW" "$C_RESET"
+    fi
+    printf '%s-----------------------------------%s\n\n' "$C_CYAN" "$C_RESET"
+
+    date +%s > "$DEPS_STAMP" 2>/dev/null || true
     return 0
 }
 
@@ -5369,7 +5447,109 @@ try:
 
     lines.append("========================================================================")
 
-    report_text = "\n".join(lines)
+    full_report_text = "\n".join(lines)
+    log_path = "/var/lib/odin-tunnel/last-preflight.log"
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "w", encoding="utf-8") as lf:
+            lf.write(full_report_text + "\n")
+    except Exception:
+        log_path = ""
+
+    # Build clean, easy-to-read summary report for terminal output
+    nbr_passed = (nbr_sa[0] >= 2) or (nbr_syn[0] >= 2)
+    ext_passed = ext_any_sa or ext_any_syn
+    ex_passed = ex_any_sa_ok
+
+    summary = []
+    summary.append("========================================================================")
+    summary.append(f"  ODIN TUNNEL v{app_version} PRE-FLIGHT  |  Iran {ir_ip} <-> Foreign {kh_seen_ip}")
+    summary.append("========================================================================")
+
+    # 1) Spoofing / DSR Capability
+    if primary_port is None:
+        spoof_status = "[UNKNOWN] Iran test ports blocked by firewall"
+        spoof_detail = "Cannot test spoofing because Iran blocked all probe ports."
+    elif hard_blockers:
+        spoof_status = "[NO] Spoofing / DSR BLOCKED"
+        spoof_detail = hard_blockers[0]
+    elif nbr_passed or ex_passed:
+        spoof_status = "[YES] Foreign server IS spoof-capable (DSR Ready!)"
+        spoof_detail = f"Spoofed Iran IP ({neighbor_ip}) passed: SYN {fmt_hits(nbr_syn)}, SYN-ACK {fmt_hits(nbr_sa)}, UDP {fmt_hits(nbr_udp)}."
+    elif ext_passed:
+        spoof_status = "[LIKELY YES] Foreign server CAN spoof (verify Iran return with Canary)"
+        spoof_detail = f"1.2.3.4 spoof passed (SYN {fmt_hits(ext_syn)}, SYN-ACK {fmt_hits(ext_sa_primary)}); Iran /24 neighbor blocked locally (often normal)."
+    else:
+        spoof_status = "[NO] Spoofing FAILED"
+        spoof_detail = "Foreign datacenter likely enforces uRPF/BCP38."
+
+    summary.append(f"  1) SPOOFING / DSR : {spoof_status}")
+    summary.append(f"     -> {spoof_detail}")
+    if extra_ips:
+        for idx, eip in enumerate(extra_ips):
+            es = spoof_matrix.get(f"ex{idx}_syn", (0, 0))
+            eaf = spoof_matrix.get(f"ex{idx}_sa_fix", (0, 0))
+            if es[0] == 0 and eaf[0] == 0:
+                summary.append(f"     -> Extra Iran IP {eip}: [FAIL] Blocked")
+            else:
+                summary.append(f"     -> Extra Iran IP {eip}: [PASS] SYN {fmt_hits(es)} | SYN-ACK {fmt_hits(eaf)}")
+
+    summary.append("------------------------------------------------------------------------")
+    summary.append("  2) WORKING TUNNEL MODES:")
+
+    if best_gue:
+        rtt_s = f" (~{best_gue[4]} ms)" if best_gue[4] is not None else ""
+        summary.append(f"     [OK]   Mode 1 - Standard GUE      : UDP {best_gue[3]}{rtt_s}  (fastest, lowest CPU)")
+    else:
+        summary.append("     [FAIL] Mode 1 - Standard GUE      : UDP ports blocked or busy")
+
+    if best_tcp:
+        bulk_note = "" if best_tcp[5] else " [WARN: bulk drop]"
+        rtt_s = f" (~{best_tcp[4]} ms)" if best_tcp[4] is not None else ""
+        summary.append(f"     [OK]   Mode 2 - Adv GUE / udp2raw : TCP {best_tcp[3]}{rtt_s}{bulk_note}  (anti-UDP-filter)")
+    else:
+        summary.append("     [FAIL] Mode 2 - Adv GUE / udp2raw : TCP ports failed")
+
+    if best_wg:
+        rtt_s = f" (~{best_wg['avg_ms']} ms)" if best_wg["avg_ms"] is not None else ""
+        summary.append(f"     [OK]   Mode 3 - WireGuard DSR     : IR:{best_wg['ir_p']} <-> KH:{best_wg['kh_p']}{rtt_s}")
+    else:
+        summary.append("     [FAIL] Mode 3 - WireGuard DSR     : Handshake or sustained UDP dropped")
+
+    if best_awg:
+        rtt_s = f" (~{best_awg['avg_ms']} ms)" if best_awg["avg_ms"] is not None else ""
+        summary.append(f"     [OK]   Mode 4 - AmneziaWG DSR     : IR:{best_awg['ir_p']} <-> KH:{best_awg['kh_p']}{rtt_s}")
+    else:
+        summary.append("     [FAIL] Mode 4 - AmneziaWG DSR     : Handshake or sustained UDP dropped")
+
+    summary.append("------------------------------------------------------------------------")
+    summary.append("  3) VERDICT & RECOMMENDED SETUP:")
+
+    if hard_blockers:
+        summary.append("     [NOT USABLE FOR DSR] Hard blocker detected -- use normal (non-DSR) tunnel.")
+    elif not working_recs:
+        summary.append("     [NO WORKING TUNNEL] Spoofing passed, but all tunnel ports failed.")
+    else:
+        rec_mode, rec_port, rec_mss, rec_rtt = working_recs[0]
+        rtt_str = f", ~{rec_rtt} ms" if rec_rtt is not None else ""
+        verdict_lbl = "[READY FOR DSR]" if (nbr_passed or ex_passed) else "[LIKELY READY -- CONFIRM WITH CANARY]"
+        summary.append(f"     {verdict_lbl}")
+        summary.append(f"     * Best Choice : {rec_mode} | {rec_port}{rtt_str} | MSS: {rec_mss}")
+        if len(working_recs) > 1:
+            alts = ", ".join(f"{m} ({pt})" for m, pt, _, _ in working_recs[1:])
+            summary.append(f"     * Other OK    : {alts}")
+        summary.append("     * Final Check : Create tunnel (Menu 1 & 2), then run Menu 4 -> 3 (Canary).")
+
+    if awg_sym_fail and awg_asym_ok:
+        summary.append("     * Note        : Use asymmetric ports for AmneziaWG (same-port pairs dropped).")
+    if wg_sym_fail and wg_asym_ok:
+        summary.append("     * Note        : Use asymmetric ports for WireGuard (same-port pairs dropped).")
+
+    summary.append("========================================================================")
+    if log_path:
+        summary.append(f"  Full technical details saved to: {log_path}")
+
+    report_text = "\n".join(summary)
     print(report_text, flush=True)
 
     try:
@@ -6192,6 +6372,7 @@ uninstall_all() {
     fi
     rm -rf "$CONF_DIR" /etc/wireguard/wg-odin*.conf "${AWG_DIR}"/awg-odin*.conf
     rm -f "$LEGACY_CONF_FILE" "${LEGACY_CONF_FILE}.v3-migrated" "$INSTALL_BIN" "$CLI_LINK_1" "$CLI_LINK_2" "$TUNE_SYSCTL_FILE" "$LIMITS_FILE"
+    rm -f "$DEPS_STAMP" "$PREFLIGHT_LOG" 2>/dev/null || true
     rmdir "$STATE_DIR" 2>/dev/null || true
     sysctl --system >/dev/null 2>&1 || true
     log "Odin Tunnel completely uninstalled (all tunnels, CLI links & services removed)."
@@ -6283,7 +6464,8 @@ Usage:
   sudo odin-tunnel apply [name]     Apply all enabled tunnels (or one by name)
   sudo odin-tunnel stop [name]      Stop all tunnels (or one by name)
   sudo odin-tunnel status [name]    Show detailed status (all or one by name)
-  sudo odin-tunnel install          Self-install to /usr/local/sbin & create CLI links
+  sudo odin-tunnel install          Self-install CLI & pre-install all tunnel prerequisites
+  sudo odin-tunnel deps             Install / verify all prerequisites (GUE/udp2raw/WG/AWG)
   sudo odin-tunnel update           Download latest version from GitHub & update CLI
   sudo odin-tunnel tune             Apply high-traffic kernel/NIC tuning only
   sudo odin-tunnel fix-rule0        Verify removal of priority-0 local lookup rule
@@ -6308,7 +6490,13 @@ main() {
         install)
             require_root
             self_install_cli 0
+            install_all_prerequisites 1
             log "Ready! Run: sudo odin-tunnel"
+            ;;
+        deps)
+            require_root
+            self_install_cli 1
+            install_all_prerequisites 1
             ;;
         update)
             require_root
@@ -6322,6 +6510,7 @@ main() {
         menu)
             require_root
             self_install_cli 0
+            install_all_prerequisites 0
             main_menu
             ;;
         apply)
