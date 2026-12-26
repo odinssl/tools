@@ -26,7 +26,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.0.1"
+APP_VERSION="4.0.2"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -1219,7 +1219,47 @@ install_pkgs() {
 }
 
 install_pkgs_optional() {
-    install_pkgs "$@" >/dev/null 2>&1 || true
+    local missing=()
+    local cmd
+    for cmd in "$@"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing+=("$cmd")
+        fi
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+
+    if command -v dpkg >/dev/null 2>&1 && [[ -n "$(dpkg --audit 2>/dev/null || true)" ]]; then
+        warn "Skipping optional package install (${missing[*]}): dpkg has unconfigured packages. Run 'sudo odin-tunnel fix-awg' or 'sudo dpkg --configure -a'."
+        return 1
+    fi
+
+    local pkgs=()
+    for cmd in "${missing[@]}"; do
+        case "$cmd" in
+            ip|ss)    pkgs+=("iproute2") ;;
+            wg)       pkgs+=("wireguard-tools") ;;
+            python3)  pkgs+=("python3") ;;
+            curl)     pkgs+=("curl") ;;
+            tar)      pkgs+=("tar") ;;
+            gpg)      pkgs+=("gnupg") ;;
+            gcc|make) pkgs+=("build-essential") ;;
+            *)        pkgs+=("$cmd") ;;
+        esac
+    done
+
+    if command -v apt-get >/dev/null 2>&1; then
+        timeout 45 env DEBIAN_FRONTEND=noninteractive apt-get             -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10             install -y --no-install-recommends "${pkgs[@]}" >/dev/null 2>&1 || {
+            warn "Optional package install skipped/failed (${pkgs[*]}). Continuing..."
+            return 1
+        }
+    elif command -v dnf >/dev/null 2>&1; then
+        timeout 45 dnf install -y "${pkgs[@]}" >/dev/null 2>&1 || return 1
+    elif command -v yum >/dev/null 2>&1; then
+        timeout 45 yum install -y "${pkgs[@]}" >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+    return 0
 }
 
 ensure_udp2raw() {
@@ -1334,19 +1374,68 @@ awg_try_load_module() {
     return 1
 }
 
+awg_disable_initrd_remake() {
+    local target_dir="${1:-}"
+    local conf
+    if [[ -n "$target_dir" && -f "${target_dir}/dkms.conf" ]]; then
+        sed -i '/^REMAKE_INITRD=/d' "${target_dir}/dkms.conf" 2>/dev/null || true
+        echo 'REMAKE_INITRD="no"' >> "${target_dir}/dkms.conf"
+        return 0
+    fi
+    for conf in /usr/src/amneziawg-*/dkms.conf; do
+        [[ -f "$conf" ]] || continue
+        sed -i '/^REMAKE_INITRD=/d' "$conf" 2>/dev/null || true
+        echo 'REMAKE_INITRD="no"' >> "$conf"
+    done
+}
+
+awg_unstick_dpkg_for_current_kernel() {
+    if ! command -v dpkg-query >/dev/null 2>&1; then
+        return 0
+    fi
+    # Only unstick dpkg if amneziawg is already working on the active running kernel
+    if ! modprobe amneziawg >/dev/null 2>&1; then
+        return 1
+    fi
+    local pkg st needs_fix=0
+    for pkg in amneziawg-dkms amneziawg amneziawg-tools; do
+        st="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+        if [[ -n "$st" && "$st" != "install ok installed" ]]; then
+            needs_fix=1
+            break
+        fi
+    done
+    (( needs_fix == 0 )) && return 0
+
+    awg_disable_initrd_remake
+    local postinst="/var/lib/dpkg/info/amneziawg-dkms.postinst"
+    if [[ -f "$postinst" ]] && ! grep -q "ODIN_SINGLE_KERNEL_GUARD" "$postinst" 2>/dev/null; then
+        log "AmneziaWG is active on $(uname -r); unsticking dpkg from secondary unbooted kernels..."
+        cp -p "$postinst" "${postinst}.odin-bak" 2>/dev/null || true
+        cat > "$postinst" <<'EOF'
+#!/bin/sh
+# ODIN_SINGLE_KERNEL_GUARD: module already built and loaded for active kernel
+set -e
+if modprobe amneziawg >/dev/null 2>&1; then
+    exit 0
+fi
+exit 0
+EOF
+        chmod 755 "$postinst"
+    fi
+    rm -f /var/crash/amneziawg-dkms.0.crash 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+    return 0
+}
+
 awg_fix_dpkg_if_needed() {
     if ! command -v dpkg-query >/dev/null 2>&1; then
         return 0
     fi
-    local pkg st
-    for pkg in amneziawg-dkms amneziawg amneziawg-tools; do
-        st="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
-        if [[ -n "$st" && "$st" != "install ok installed" ]]; then
-            log "Running dpkg --configure -a to finalize pending package state (${pkg}: ${st})..."
-            DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
-            return 0
-        fi
-    done
+    if modprobe amneziawg >/dev/null 2>&1; then
+        awg_unstick_dpkg_for_current_kernel
+        return 0
+    fi
     return 0
 }
 
@@ -1493,7 +1582,9 @@ patch_and_rebuild_amneziawg_dkms() {
     kbuild_dir="${kbuild_dir:-$src_dir}"
     make_log="/var/lib/dkms/${pkg_name}/${pkg_ver}/build/make.log"
 
-    log "Checking AmneziaWG DKMS (${pkg_name}/${pkg_ver}) for kernel ${kver}..."
+    log "Checking AmneziaWG DKMS (${pkg_name}/${pkg_ver}) for active kernel ${kver} only (REMAKE_INITRD=no)..."
+    awg_disable_initrd_remake "$src_dir"
+    rm -f /var/crash/amneziawg-dkms.0.crash 2>/dev/null || true
 
     # Ensure module is registered with DKMS
     if ! dkms status "${pkg_name}/${pkg_ver}" 2>/dev/null | grep -q "${pkg_name}"; then
@@ -1520,12 +1611,14 @@ patch_and_rebuild_amneziawg_dkms() {
         fi
     fi
 
-    # Attempt 1: build and install via DKMS
+    # Attempt 1: build and install via DKMS (active kernel only, no initramfs rebuild)
     log "Building ${pkg_name}/${pkg_ver} for kernel ${kver}..."
     if dkms build -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force && \
        dkms install -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force; then
-        DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
-        awg_try_load_module && return 0
+        if awg_try_load_module; then
+            awg_unstick_dpkg_for_current_kernel
+            return 0
+        fi
         return 1
     fi
 
@@ -1542,8 +1635,10 @@ patch_and_rebuild_amneziawg_dkms() {
             log "Retrying DKMS build after installing matching GCC version..."
             if dkms build -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force && \
                dkms install -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force; then
-                DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
-                awg_try_load_module && return 0
+                if awg_try_load_module; then
+                    awg_unstick_dpkg_for_current_kernel
+                    return 0
+                fi
                 return 1
             fi
         fi
@@ -1555,8 +1650,10 @@ patch_and_rebuild_amneziawg_dkms() {
                     compat_applied="1"
                     if dkms build -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force && \
                        dkms install -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force; then
-                        DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
-                        awg_try_load_module && return 0
+                        if awg_try_load_module; then
+                            awg_unstick_dpkg_for_current_kernel
+                            return 0
+                        fi
                         return 1
                     fi
                 fi
@@ -1567,8 +1664,10 @@ patch_and_rebuild_amneziawg_dkms() {
             if awg_rewrite_timer_calls_direct "$kbuild_dir" "$need_td" "$need_tds"; then
                 if dkms build -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force && \
                    dkms install -m "$pkg_name" -v "$pkg_ver" -k "$kver" --force; then
-                    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
-                    awg_try_load_module && return 0
+                    if awg_try_load_module; then
+                        awg_unstick_dpkg_for_current_kernel
+                        return 0
+                    fi
                     return 1
                 fi
             fi
@@ -1674,16 +1773,34 @@ ensure_amneziawg() {
             smart_apt_install build-essential dkms "linux-headers-$(uname -r)" || \
                 warn "Exact kernel headers/build tools for $(uname -r) reported errors; checking existing headers..."
 
-            log "[4/4] Installing amneziawg & amneziawg-tools..."
-            smart_apt_install amneziawg amneziawg-tools || \
-                smart_apt_install amneziawg-dkms amneziawg-tools || \
-                smart_apt_install amneziawg-tools || true
+            log "[4/4] Installing amneziawg-tools & fast single-kernel amneziawg-dkms..."
+            smart_apt_install amneziawg-tools || true
 
-            # If dpkg halted during amneziawg-dkms postinst (e.g. Linux 5.15 timer_delete error), patch & rebuild now
+            # Pre-disable REMAKE_INITRD if source already exists; otherwise unpack & build ONLY for active kernel
+            if [[ -z "$(awg_find_latest_src_dir)" ]]; then
+                local awg_dl_dir
+                awg_dl_dir="$(mktemp -d)"
+                log "Downloading amneziawg-dkms package for fast single-kernel build (skipping initramfs & unbooted kernels)..."
+                if (cd "$awg_dl_dir" && timeout 90 apt-get download amneziawg-dkms >/dev/null 2>&1) ||                    (proxy_available && cd "$awg_dl_dir" && timeout 90 apt-get -o "Acquire::http::Proxy=${FALLBACK_PROXY}" -o "Acquire::https::Proxy=${FALLBACK_PROXY}" download amneziawg-dkms >/dev/null 2>&1); then
+                    local deb_f
+                    deb_f="$(ls -1 "${awg_dl_dir}"/amneziawg-dkms_*.deb 2>/dev/null | head -n 1 || true)"
+                    if [[ -n "$deb_f" ]]; then
+                        dpkg --unpack "$deb_f" >/dev/null 2>&1 || true
+                        awg_disable_initrd_remake
+                    fi
+                else
+                    smart_apt_install amneziawg-dkms || true
+                fi
+                rm -rf "$awg_dl_dir"
+            else
+                awg_disable_initrd_remake
+            fi
+
+            # Build and install strictly for active kernel $(uname -r) with REMAKE_INITRD=no
             load_rc=0
             awg_try_load_module || load_rc=$?
             if (( load_rc != 0 && load_rc != 2 )) && [[ -n "$(awg_find_latest_src_dir)" ]]; then
-                log "Kernel module did not load after apt install; running automated DKMS patch & rebuild..."
+                log "Building AmneziaWG kernel module for $(uname -r) only..."
                 patch_and_rebuild_amneziawg_dkms || true
             fi
 
@@ -2727,17 +2844,26 @@ self_install_cli() {
         fi
     elif [[ -n "${ODIN_SCRIPT_URL:-}" ]]; then
         mkdir -p "$(dirname "$INSTALL_BIN")"
-        local tmpf
+        local tmpf dl_url old_ver new_ver
         tmpf="$(mktemp)"
-        if smart_curl -fsSL -H "Cache-Control: no-cache" "$ODIN_SCRIPT_URL" -o "$tmpf" 2>/dev/null             && [[ -s "$tmpf" ]]             && head -n 1 "$tmpf" | grep -q '^#!/usr/bin/env bash'             && bash -n "$tmpf" 2>/dev/null; then
+        old_ver="$(sed -n 's/^APP_VERSION="\([^"]*\)"/\1/p' "$INSTALL_BIN" 2>/dev/null | head -n 1 || echo "none")"
+        if [[ "$ODIN_SCRIPT_URL" == *"?"* ]]; then
+            dl_url="${ODIN_SCRIPT_URL}&t=$(date +%s)"
+        else
+            dl_url="${ODIN_SCRIPT_URL}?t=$(date +%s)"
+        fi
+        if smart_curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" "$dl_url" -o "$tmpf" 2>/dev/null             && [[ -s "$tmpf" ]]             && head -n 1 "$tmpf" | grep -q '^#!/usr/bin/env bash'             && bash -n "$tmpf" 2>/dev/null; then
+            new_ver="$(sed -n 's/^APP_VERSION="\([^"]*\)"/\1/p' "$tmpf" 2>/dev/null | head -n 1 || echo "?")"
             if [[ "$force_download" == "1" || ! -f "$INSTALL_BIN" ]] || ! cmp -s "$tmpf" "$INSTALL_BIN" 2>/dev/null; then
                 install -m 755 "$tmpf" "$INSTALL_BIN"
                 if [[ "$quiet" != "1" ]]; then
-                    log "Downloaded & installed Odin Tunnel to ${INSTALL_BIN} (CLI: odin-tunnel)"
+                    log "Installed Odin Tunnel v${new_ver} (was v${old_ver}) to ${INSTALL_BIN} (CLI: odin-tunnel)"
                 fi
             elif [[ "$force_download" == "1" && "$quiet" != "1" ]]; then
-                log "Odin Tunnel at ${INSTALL_BIN} is already up to date."
+                log "Odin Tunnel at ${INSTALL_BIN} is already up to date (v${new_ver})."
             fi
+        elif [[ "$force_download" == "1" ]]; then
+            err "Failed to download valid update from ${ODIN_SCRIPT_URL}."
         elif [[ ! -x "$INSTALL_BIN" && "$quiet" != "1" ]]; then
             warn "Auto-download from ${ODIN_SCRIPT_URL} failed; save script to ${INSTALL_BIN} manually for reboot persistence."
         fi
@@ -4317,7 +4443,7 @@ token_test_foreign() {
     clean_ipt_by_tag "$TEST_COMMENT"
     open_test_port_rules_foreign
 
-    printf '\nRunning Odin Tunnel v4.0.1 realistic pre-flight diagnostics...\n\n'
+    printf '\nRunning Odin Tunnel v%s realistic pre-flight diagnostics...\n\n' "$APP_VERSION"
 
     python3 - "$APP_VERSION" "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_SPORT_PROBE" "$T_P_GUE" "$T_WG_PAIRS" "$T_AWG_PAIRS" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" "$loc_rule0" "$loc_offload" <<'PYEOF' || true
 import json
@@ -5236,7 +5362,7 @@ try:
             alts = ", ".join(f"{m} ({pt})" for m, pt, _, _ in working_recs[1:])
             lines.append(f"    * Alternatives : {alts}")
         lines.append("    * REALITY CHECK: Confirm real client return path (src=" + ir_ip + ") using")
-        lines.append("                     Menu 5 -> Option 3 (Live End-to-End DSR Canary Proof)!")
+        lines.append("                     Menu 4 -> Option 3 (Live End-to-End DSR Canary Proof)!")
 
     if blocked_ports:
         lines.append(f"    * Blocked spoof dst port(s): {', '.join(str(p) for p in blocked_ports)}")
@@ -5351,7 +5477,7 @@ canary_iran() {
 
     printf '\n%s================================================================%s\n' "$C_GREEN" "$C_RESET"
     printf '%sCANARY FORWARDING ACTIVE ON %s:%s%s\n' "$C_BOLD$C_GREEN" "$IR_IP" "$cport" "$C_RESET"
-    printf 'Step 1) On FOREIGN (%s), open Menu 5 -> Option 3 -> 2 (port %s).\n' "$KH_IP" "$cport"
+    printf 'Step 1) On FOREIGN (%s), open Menu 4 -> Option 3 -> 2 (port %s).\n' "$KH_IP" "$cport"
     printf 'Step 2) From a REAL CLIENT (mobile/home PC) OR a 2nd Iran server (e.g. Odin5),\n'
     printf '        run this exact command (tests 1x 2MB + 5x 200KB = 3.00 MB across 6 flows):\n\n'
     printf '%sfor sz in 2048 200 200 200 200 200; do curl -sS -o /dev/null --max-time 15 -w "sz=%%{size_download}B code=%%{http_code} spd=%%{speed_download}B/s\\n" "http://%s:%s/canary?kb=$sz"; done%s\n\n' "$C_BOLD$C_YELLOW" "$IR_IP" "$cport" "$C_RESET"
@@ -6161,6 +6287,7 @@ Usage:
   sudo odin-tunnel update           Download latest version from GitHub & update CLI
   sudo odin-tunnel tune             Apply high-traffic kernel/NIC tuning only
   sudo odin-tunnel fix-rule0        Verify removal of priority-0 local lookup rule
+  sudo odin-tunnel fix-awg          Fast-build AmneziaWG for active kernel & unstick dpkg
   sudo odin-tunnel proxy-test       Test direct vs fallback proxy connectivity
   sudo odin-tunnel uninstall        Remove all tunnels, configs, CLI links & services
 
@@ -6217,6 +6344,16 @@ main() {
         fix-rule0)
             require_root
             ensure_local_rule_at_1000
+            ;;
+        fix-awg)
+            require_root
+            awg_disable_initrd_remake
+            if awg_try_load_module; then
+                awg_unstick_dpkg_for_current_kernel
+                log "AmneziaWG is already active on $(uname -r) and dpkg is clean."
+            else
+                patch_and_rebuild_amneziawg_dkms || ensure_amneziawg
+            fi
             ;;
         stop)
             require_root
