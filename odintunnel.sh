@@ -26,7 +26,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.0.0"
+APP_VERSION="4.0.1"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -570,7 +570,7 @@ tunnel_runtime_state() {
             ;;
         gue)
             if [[ "$role_t" == "foreign" ]]; then
-                if ip addr show dev lo 2>/dev/null | grep -qw "${ir_t}/32"; then echo "UP"; else echo "DOWN"; fi
+                if lo_has_ipv4 "$ir_t"; then echo "UP"; else echo "DOWN"; fi
             else
                 if command -v ipvsadm >/dev/null 2>&1 && ipvsadm -Ln 2>/dev/null | grep -q "${ir_t}:"; then echo "UP"; else echo "DOWN"; fi
             fi
@@ -2083,16 +2083,30 @@ clean_ipt_comment() {
     clean_ipt_by_tag "$IPT_COMMENT"
 }
 
+has_local_rule_at_pref() {
+    local pref="$1"
+    local rules
+    rules="$(ip -4 rule show 2>/dev/null || true)"
+    grep -qE "^[[:space:]]*${pref}:[[:space:]]+from all lookup (local|255)([[:space:]]|$)" <<< "$rules"
+}
+
+lo_has_ipv4() {
+    local ip="$1"
+    local addrs
+    addrs="$(ip -4 addr show dev lo 2>/dev/null || true)"
+    grep -qw "${ip}/32" <<< "$addrs"
+}
+
 ensure_local_rule_at_1000() {
-    if ! ip -4 rule show | grep -qE '^1000:[[:space:]]+from all lookup local'; then
-        ip -4 rule add pref 1000 lookup local || die "Failed to add priority 1000 local rule."
+    if ! has_local_rule_at_pref 1000; then
+        ip -4 rule add pref 1000 lookup local 2>/dev/null || true
     fi
-    if ! ip -4 rule show | grep -qE '^1000:[[:space:]]+from all lookup local'; then
+    if ! has_local_rule_at_pref 1000; then
         die "Failed to verify priority 1000 local rule; aborting to preserve connectivity."
     fi
 
     local attempt=0 del_err=""
-    while ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; do
+    while has_local_rule_at_pref 0; do
         attempt=$((attempt + 1))
         if (( attempt > 5 )); then
             err "Rule '0: from all lookup local' is still present after removal attempts!"
@@ -2100,7 +2114,7 @@ ensure_local_rule_at_1000() {
             die "Cannot enforce DSR policy routing while rule 0 stays above rule 90/100."
         fi
         del_err="$(ip -4 rule del pref 0 lookup local 2>&1 || true)"
-        if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+        if has_local_rule_at_pref 0; then
             del_err="$(ip -4 rule del priority 0 2>&1 || true)"
         fi
     done
@@ -2113,16 +2127,16 @@ restore_local_rule_to_0_if_unused() {
     if any_other_tunnel_needs_policy_routing "$exclude_name"; then
         return 0
     fi
-    if ! ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
-        ip -4 rule add pref 0 lookup local
+    if ! has_local_rule_at_pref 0; then
+        ip -4 rule add pref 0 lookup local 2>/dev/null || true
     fi
     ip -4 rule del pref 1000 lookup local 2>/dev/null || true
     ip -4 route flush cache 2>/dev/null || true
 }
 
 restore_local_rule_to_0() {
-    if ! ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
-        ip -4 rule add pref 0 lookup local
+    if ! has_local_rule_at_pref 0; then
+        ip -4 rule add pref 0 lookup local 2>/dev/null || true
     fi
     ip -4 rule del pref 90 2>/dev/null || true
     ip -4 rule del pref 100 2>/dev/null || true
@@ -2267,7 +2281,7 @@ teardown_runtime() {
     if [[ "$ROLE" == "foreign" ]]; then
         normalize_tun_ports
         if [[ -n "$IR_IP" ]] && ! other_active_tunnel_uses_vip "$IR_IP" "$TUN_NAME"; then
-            if ip addr show dev lo 2>/dev/null | grep -qw "${IR_IP}/32"; then
+            if lo_has_ipv4 "$IR_IP"; then
                 ip addr del "${IR_IP}/32" dev lo 2>/dev/null || true
             fi
         fi
@@ -2650,7 +2664,7 @@ apply_foreign() {
         done
     done
 
-    if ! ip addr show dev lo | grep -qw "${IR_IP}/32"; then
+    if ! lo_has_ipv4 "$IR_IP"; then
         ip addr add "${IR_IP}/32" dev lo
     fi
 
@@ -3492,7 +3506,7 @@ manage_tunnels_menu() {
                     local ans
                     read -r -p "Permanently delete tunnel [${TUN_NAME}]? [y/N]: " ans
                     if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
-                        teardown_runtime
+                        teardown_runtime || true
                         rm -f "$CONF_FILE" "$WG_CONF" "$AWG_CONF"
                         log "Tunnel [${TUN_NAME}] deleted (other tunnels unaffected)."
                         pause_key
@@ -3527,7 +3541,7 @@ cleanup_kh_test() {
     trap - INT TERM
     clean_ipt_by_tag "$TEST_COMMENT"
     if (( _ODIN_KH_RESTORE_VIP == 1 )) && [[ -n "$_ODIN_KH_RESTORE_IP" ]]; then
-        if ! ip addr show dev lo 2>/dev/null | grep -qw "${_ODIN_KH_RESTORE_IP}/32"; then
+        if ! lo_has_ipv4 "$_ODIN_KH_RESTORE_IP"; then
             ip addr add "${_ODIN_KH_RESTORE_IP}/32" dev lo 2>/dev/null || true
             log "Restored active DSR VIP ${_ODIN_KH_RESTORE_IP}/32 on lo."
         fi
@@ -4278,7 +4292,7 @@ token_test_foreign() {
     _ODIN_KH_RESTORE_IP="$T_IR_IP"
     trap cleanup_kh_test INT TERM
 
-    if ip addr show dev lo 2>/dev/null | grep -qw "${T_IR_IP}/32"; then
+    if lo_has_ipv4 "$T_IR_IP"; then
         warn "Active DSR VIP (${T_IR_IP}/32) is currently bound on lo on this Foreign server."
         local ans
         read -r -p "Temporarily remove ${T_IR_IP}/32 from lo during this test and restore right after? [Y/n]: " ans
@@ -4293,7 +4307,7 @@ token_test_foreign() {
     fi
 
     local loc_rule0="0"
-    if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+    if has_local_rule_at_pref 0; then
         loc_rule0="1"
     fi
     local loc_if loc_offload
@@ -4303,7 +4317,7 @@ token_test_foreign() {
     clean_ipt_by_tag "$TEST_COMMENT"
     open_test_port_rules_foreign
 
-    printf '\nRunning Odin Tunnel v3.3.1 realistic pre-flight diagnostics...\n\n'
+    printf '\nRunning Odin Tunnel v4.0.1 realistic pre-flight diagnostics...\n\n'
 
     python3 - "$APP_VERSION" "$T_IR_IP" "$T_CTRL_PORT" "$T_SPOOF_PORTS" "$T_SPORT_PROBE" "$T_P_GUE" "$T_WG_PAIRS" "$T_AWG_PAIRS" "$T_P_TCP" "$T_EXTRA_IPS" "$T_SECRET" "$loc_rule0" "$loc_offload" <<'PYEOF' || true
 import json
@@ -5393,14 +5407,14 @@ canary_foreign() {
 
     # Pre-check critical Foreign invariants before running Canary
     if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" ]]; then
-        if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+        if has_local_rule_at_pref 0; then
             err "CRITICAL TRAP: '0: from all lookup local' is still present on Foreign!"
             err "Run: sudo ip -4 rule del pref 0 lookup local"
             pause_key
             return
         fi
     fi
-    if ! ip addr show dev lo 2>/dev/null | grep -qw "${IR_IP}/32"; then
+    if ! lo_has_ipv4 "$IR_IP"; then
         err "VIP ${IR_IP}/32 is NOT bound on lo! Re-run Option 2 or Option 8."
         pause_key
         return
@@ -5793,14 +5807,14 @@ test_active_health() {
 
     if [[ "$ROLE" == "foreign" ]]; then
         printf '\nForeign DSR & Trap Audit:\n'
-        if ip addr show dev lo | grep -qw "${IR_IP}/32"; then
+        if lo_has_ipv4 "$IR_IP"; then
             printf '%s[PASS]%s VIP %s/32 is bound on lo\n' "$C_GREEN" "$C_RESET" "$IR_IP"
         else
             printf '%s[FAIL]%s VIP %s/32 is MISSING on lo\n' "$C_RED" "$C_RESET" "$IR_IP"
         fi
 
         if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" ]]; then
-            if ip -4 rule show | grep -qE '^0:[[:space:]]+from all lookup local'; then
+            if has_local_rule_at_pref 0; then
                 printf '%s[FAIL]%s Rule 0 (lookup local) is STILL PRESENT! Run: sudo ip -4 rule del pref 0 lookup local\n' "$C_RED" "$C_RESET"
             else
                 printf '%s[PASS]%s Rule 0 removed (local table moved after policy rules)\n' "$C_GREEN" "$C_RESET"
