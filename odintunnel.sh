@@ -26,7 +26,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.1.0"
+APP_VERSION="4.1.1"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -110,6 +110,7 @@ DISABLE_OFFLOAD="on"
 FALLBACK_PROXY="${ODIN_PROXY:-$DEFAULT_FALLBACK_PROXY}"
 PROXY_MODE="${ODIN_PROXY_MODE:-$DEFAULT_PROXY_MODE}"
 USE_PROXY_NOW="0"
+APT_UPDATED_THIS_RUN="0"
 IR_PRIV=""
 IR_PUB=""
 KH_PRIV=""
@@ -954,6 +955,11 @@ apt_proxy_args() {
 }
 
 smart_apt_update() {
+    local force="${1:-0}"
+    if [[ "$force" != "1" && "${APT_UPDATED_THIS_RUN:-0}" == "1" ]]; then
+        return 0
+    fi
+
     local -a base_opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=12 -o Acquire::https::Timeout=12)
     local try_direct=1
     if [[ "$PROXY_MODE" == "always" ]]; then
@@ -965,6 +971,7 @@ smart_apt_update() {
     if (( try_direct == 1 )); then
         log "Running apt-get update (direct, timeout 45s)..."
         if timeout 45 env DEBIAN_FRONTEND=noninteractive apt-get "${base_opts[@]}" update; then
+            APT_UPDATED_THIS_RUN="1"
             return 0
         fi
         if ! proxy_available; then
@@ -982,6 +989,7 @@ smart_apt_update() {
     mapfile -t pxy_opts < <(apt_proxy_args "$FALLBACK_PROXY")
     log "Running apt-get update via fallback proxy..."
     if timeout 120 env DEBIAN_FRONTEND=noninteractive apt-get "${pxy_opts[@]}" update; then
+        APT_UPDATED_THIS_RUN="1"
         return 0
     fi
 
@@ -990,7 +998,10 @@ smart_apt_update() {
     if [[ "$alt_socks" != "$FALLBACK_PROXY" ]]; then
         warn "apt-get update over HTTP proxy failed. Retrying once with higher timeout..."
         local -a pxy_opts_http=(-o Acquire::Retries=2 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 -o "Acquire::http::Proxy=${FALLBACK_PROXY}" -o "Acquire::https::Proxy=${FALLBACK_PROXY}")
-        timeout 150 env DEBIAN_FRONTEND=noninteractive apt-get "${pxy_opts_http[@]}" update && return 0
+        if timeout 150 env DEBIAN_FRONTEND=noninteractive apt-get "${pxy_opts_http[@]}" update; then
+            APT_UPDATED_THIS_RUN="1"
+            return 0
+        fi
     fi
     return 1
 }
@@ -999,7 +1010,17 @@ smart_apt_install() {
     local -a pkgs=("$@")
     [[ ${#pkgs[@]} -eq 0 ]] && return 0
 
-    local -a base_opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+    local -a common_env=(
+        DEBIAN_FRONTEND=noninteractive
+        NEEDRESTART_MODE=l
+        NEEDRESTART_SUSPEND=1
+        UCF_FORCE_CONFFOLD=1
+    )
+    local -a dpkg_opts=(
+        -o Dpkg::Options::=--force-confdef
+        -o Dpkg::Options::=--force-confold
+    )
+    local -a base_opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 "${dpkg_opts[@]}")
     local try_direct=1
     if [[ "$PROXY_MODE" == "always" ]]; then
         try_direct=0
@@ -1007,26 +1028,41 @@ smart_apt_install() {
         try_direct=0
     fi
 
+    # Phase 1: Download-only with strict network timeout so slow unpack/compile never triggers false proxy retries
+    local dl_ok=0
     if (( try_direct == 1 )); then
-        log "Installing package(s) directly: ${pkgs[*]} ..."
-        if timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get "${base_opts[@]}" install -y "${pkgs[@]}"; then
-            return 0
+        log "Downloading package(s) directly: ${pkgs[*]} ..."
+        if timeout 90 env "${common_env[@]}" apt-get "${base_opts[@]}" install -y --no-install-recommends -d "${pkgs[@]}"; then
+            dl_ok=1
+        elif proxy_available; then
+            warn "Direct download failed or timed out. Switching to fallback proxy ($(mask_proxy_url "$FALLBACK_PROXY"))..."
+            USE_PROXY_NOW="1"
         fi
+    fi
+
+    if (( dl_ok == 0 )); then
         if ! proxy_available; then
             return 1
         fi
-        warn "Direct apt-get install failed or timed out. Retrying via proxy ($(mask_proxy_url "$FALLBACK_PROXY"))..."
-        USE_PROXY_NOW="1"
+        local -a pxy_opts=()
+        mapfile -t pxy_opts < <(apt_proxy_args "$FALLBACK_PROXY")
+        pxy_opts+=("${dpkg_opts[@]}")
+        log "Downloading package(s) via fallback proxy: ${pkgs[*]} ..."
+        if ! timeout 150 env "${common_env[@]}" apt-get "${pxy_opts[@]}" install -y --no-install-recommends -d "${pkgs[@]}"; then
+            return 1
+        fi
     fi
 
-    if ! proxy_available; then
-        return 1
+    # Phase 2: Local unpack & configure without killing dpkg mid-operation
+    log "Unpacking & configuring package(s): ${pkgs[*]} ..."
+    if [[ "$USE_PROXY_NOW" == "1" ]] && proxy_available; then
+        local -a pxy_opts2=()
+        mapfile -t pxy_opts2 < <(apt_proxy_args "$FALLBACK_PROXY")
+        pxy_opts2+=("${dpkg_opts[@]}")
+        env "${common_env[@]}" apt-get "${pxy_opts2[@]}" install -y --no-install-recommends "${pkgs[@]}"
+    else
+        env "${common_env[@]}" apt-get "${base_opts[@]}" install -y --no-install-recommends "${pkgs[@]}"
     fi
-
-    local -a pxy_opts=()
-    mapfile -t pxy_opts < <(apt_proxy_args "$FALLBACK_PROXY")
-    log "Installing package(s) via fallback proxy: ${pkgs[*]} ..."
-    timeout 300 env DEBIAN_FRONTEND=noninteractive apt-get "${pxy_opts[@]}" install -y "${pkgs[@]}"
 }
 
 test_proxy_connectivity() {
@@ -1250,7 +1286,7 @@ install_pkgs_optional() {
     done
 
     if command -v apt-get >/dev/null 2>&1; then
-        timeout 45 env DEBIAN_FRONTEND=noninteractive apt-get             -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10             install -y --no-install-recommends "${pkgs[@]}" >/dev/null 2>&1 || {
+        timeout 45 env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y --no-install-recommends "${pkgs[@]}" >/dev/null 2>&1 || {
             warn "Optional package install skipped/failed (${pkgs[*]}). Continuing..."
             return 1
         }
@@ -1769,7 +1805,7 @@ ensure_amneziawg() {
             fi
 
             log "[2/4] Updating package lists..."
-            smart_apt_update || warn "apt-get update reported errors; continuing to package install attempt..."
+            smart_apt_update 1 || warn "apt-get update reported errors; continuing to package install attempt..."
 
             log "[3/4] Ensuring build-essential, DKMS & kernel headers for $(uname -r)..."
             smart_apt_install build-essential dkms "linux-headers-$(uname -r)" || \
@@ -1846,21 +1882,26 @@ ensure_amneziawg() {
 
 install_all_prerequisites() {
     local force="${1:-0}"
+    local with_awg="${2:-0}"
     mkdir -p "$STATE_DIR"
 
-    if [[ "$force" != "1" && -f "$DEPS_STAMP" ]]; then
+    if [[ "$force" != "1" && "$with_awg" != "1" && -f "$DEPS_STAMP" ]]; then
         return 0
     fi
 
     load_global_prefs
-    printf '\n%s=== ODIN TUNNEL v%s -- INSTALLING ALL PREREQUISITES ===%s\n' "$C_BOLD$C_CYAN" "$APP_VERSION" "$C_RESET"
-    log "Preparing all packages and binaries upfront (Base, GUE, udp2raw, WireGuard, AmneziaWG)..."
+    printf '\n%s=== ODIN TUNNEL v%s -- FAST PREREQUISITES SETUP ===%s\n' "$C_BOLD$C_CYAN" "$APP_VERSION" "$C_RESET"
+    if [[ "$with_awg" == "1" ]]; then
+        log "Preparing all prerequisites including AmneziaWG kernel module..."
+    else
+        log "Preparing fast prerequisites (Base, Diagnostics, GUE, udp2raw, WireGuard)..."
+    fi
 
     # Unstick any prior broken amneziawg-dkms dpkg state before running apt
     awg_fix_dpkg_if_needed || true
 
-    # Step 1: Core + Diagnostic + GUE + WireGuard packages in one batch
-    log "[1/3] Checking core system, diagnostic, GUE & WireGuard packages..."
+    # Step 1: Core + Diagnostic + GUE + WireGuard packages in one lightweight batch (--no-install-recommends)
+    log "[1/2] Checking core, diagnostic, GUE & WireGuard packages..."
     local -a base_cmds=(ip ss iptables ipvsadm ethtool curl tar python3 tcpdump hping3 wg)
     local -a missing_cmds=()
     local c
@@ -1876,43 +1917,45 @@ install_all_prerequisites() {
     fi
 
     # Step 2: udp2raw binary for Mode 2 (Advanced GUE)
-    log "[2/3] Checking udp2raw binary (Mode 2: Advanced GUE)..."
+    log "[2/2] Checking udp2raw binary (Mode 2: Advanced GUE)..."
     if ! ensure_udp2raw; then
         warn "udp2raw download failed (Mode 2 will retry when selected)."
     fi
 
-    # Step 3: Fast single-kernel AmneziaWG for Mode 4 (never hangs on initramfs/unbooted kernels)
-    log "[3/3] Checking AmneziaWG (Mode 4: fast single-kernel build)..."
-    if ! ensure_amneziawg; then
-        warn "AmneziaWG setup could not complete on this kernel (Modes 1, 2 & 3 remain fully usable)."
+    # Optional: AmneziaWG (Mode 4) only when explicitly requested via `deps-awg` or when Mode 4 is selected
+    if [[ "$with_awg" == "1" ]]; then
+        log "[+] Installing AmneziaWG (Mode 4: fast single-kernel build)..."
+        if ! ensure_amneziawg; then
+            warn "AmneziaWG setup could not complete on this kernel (Modes 1, 2 & 3 remain fully usable)."
+        fi
     fi
 
     # Summary table
     printf '\n%s--- PREREQUISITES READY SUMMARY ---%s\n' "$C_BOLD$C_CYAN" "$C_RESET"
     if command -v ip >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1 && command -v ethtool >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && command -v tcpdump >/dev/null 2>&1; then
-        printf '  %s[OK]%s   Base & Diagnostics (ip, iptables, ethtool, python3, tcpdump, hping3)\n' "$C_GREEN" "$C_RESET"
+        printf '  %s[OK]%s        Base & Diagnostics (ip, iptables, ethtool, python3, tcpdump, hping3)\n' "$C_GREEN" "$C_RESET"
     else
-        printf '  %s[WARN]%s Base & Diagnostics (some tools missing)\n' "$C_YELLOW" "$C_RESET"
+        printf '  %s[WARN]%s      Base & Diagnostics (some tools missing)\n' "$C_YELLOW" "$C_RESET"
     fi
     if command -v ipvsadm >/dev/null 2>&1; then
-        printf '  %s[OK]%s   Mode 1: Standard GUE (ipvsadm)\n' "$C_GREEN" "$C_RESET"
+        printf '  %s[OK]%s        Mode 1: Standard GUE (ipvsadm)\n' "$C_GREEN" "$C_RESET"
     else
-        printf '  %s[WARN]%s Mode 1: Standard GUE (ipvsadm missing)\n' "$C_YELLOW" "$C_RESET"
+        printf '  %s[WARN]%s      Mode 1: Standard GUE (ipvsadm missing)\n' "$C_YELLOW" "$C_RESET"
     fi
     if [[ -x "$UDP2RAW_BIN" ]] || command -v udp2raw >/dev/null 2>&1; then
-        printf '  %s[OK]%s   Mode 2: Advanced GUE (udp2raw)\n' "$C_GREEN" "$C_RESET"
+        printf '  %s[OK]%s        Mode 2: Advanced GUE (udp2raw)\n' "$C_GREEN" "$C_RESET"
     else
-        printf '  %s[WARN]%s Mode 2: Advanced GUE (udp2raw missing)\n' "$C_YELLOW" "$C_RESET"
+        printf '  %s[WARN]%s      Mode 2: Advanced GUE (udp2raw missing)\n' "$C_YELLOW" "$C_RESET"
     fi
     if command -v wg >/dev/null 2>&1 && (modprobe wireguard 2>/dev/null || true); then
-        printf '  %s[OK]%s   Mode 3: WireGuard DSR (wg)\n' "$C_GREEN" "$C_RESET"
+        printf '  %s[OK]%s        Mode 3: WireGuard DSR (wg)\n' "$C_GREEN" "$C_RESET"
     else
-        printf '  %s[WARN]%s Mode 3: WireGuard DSR (wg missing)\n' "$C_YELLOW" "$C_RESET"
+        printf '  %s[WARN]%s      Mode 3: WireGuard DSR (wg missing)\n' "$C_YELLOW" "$C_RESET"
     fi
     if command -v awg >/dev/null 2>&1 && (modprobe amneziawg 2>/dev/null || command -v amneziawg-go >/dev/null 2>&1); then
-        printf '  %s[OK]%s   Mode 4: AmneziaWG DSR (awg + module)\n' "$C_GREEN" "$C_RESET"
+        printf '  %s[OK]%s        Mode 4: AmneziaWG DSR (awg + module ready)\n' "$C_GREEN" "$C_RESET"
     else
-        printf '  %s[WARN]%s Mode 4: AmneziaWG DSR (unavailable on this kernel -- use Mode 1/2/3)\n' "$C_YELLOW" "$C_RESET"
+        printf '  %s[ON-DEMAND]%s Mode 4: AmneziaWG DSR (auto-installs when Mode 4 is chosen, or run: odin-tunnel deps-awg)\n' "$C_CYAN" "$C_RESET"
     fi
     printf '%s-----------------------------------%s\n\n' "$C_CYAN" "$C_RESET"
 
@@ -6465,7 +6508,8 @@ Usage:
   sudo odin-tunnel stop [name]      Stop all tunnels (or one by name)
   sudo odin-tunnel status [name]    Show detailed status (all or one by name)
   sudo odin-tunnel install          Self-install CLI & pre-install all tunnel prerequisites
-  sudo odin-tunnel deps             Install / verify all prerequisites (GUE/udp2raw/WG/AWG)
+  sudo odin-tunnel deps             Install fast prerequisites (Base/GUE/udp2raw/WG)
+  sudo odin-tunnel deps-awg         Pre-install AmneziaWG kernel module & tools (Mode 4)
   sudo odin-tunnel update           Download latest version from GitHub & update CLI
   sudo odin-tunnel tune             Apply high-traffic kernel/NIC tuning only
   sudo odin-tunnel fix-rule0        Verify removal of priority-0 local lookup rule
@@ -6496,7 +6540,12 @@ main() {
         deps)
             require_root
             self_install_cli 1
-            install_all_prerequisites 1
+            install_all_prerequisites 1 0
+            ;;
+        deps-awg)
+            require_root
+            self_install_cli 1
+            install_all_prerequisites 1 1
             ;;
         update)
             require_root
