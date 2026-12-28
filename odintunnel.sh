@@ -13,6 +13,8 @@ set -euo pipefail
 #   6. AmneziaWG WS+TLS   (AmneziaWG DSR wrapped in wstunnel -- Encrypted CDN/Clean IP)
 #   7. Raw GRE DSR        (Kernel L3 GRE Proto 47 -- Zero UDP loss, highest speed)
 #   8. Raw IPIP DSR       (Kernel L3 IPIP Proto 4 -- Minimal overhead, zero UDP loss)
+#   9. Fake-IP Spoof DSR  (Two-Way IP Spoofing: FakeTCP/AES, GRE, or IPIP)
+#  10. ProNet TCP Spoof   (WaterWall RawSocket+NFQUEUE Symmetric Blackout Mode)
 #
 # Features:
 #   - Full Multi-Tunnel DSR Engine: N-Iran -> 1-Foreign, 1-Iran -> N-Foreign,
@@ -31,7 +33,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.4.0"
+APP_VERSION="4.7.0"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -57,6 +59,10 @@ WSTUNNEL_SERVICE_NAME="odin-wstunnel.service"
 WSTUNNEL_SERVICE="/etc/systemd/system/odin-wstunnel.service"
 WSTUNNEL_BIN="/usr/local/bin/wstunnel"
 WSTUNNEL_VERSION="10.1.9"
+WW_SERVICE_NAME="odin-waterwall.service"
+WW_SERVICE="/etc/systemd/system/odin-waterwall.service"
+WW_BIN="/usr/local/bin/waterwall"
+WW_VERSION="1.46.96"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/odinssl/tools/main/odintunnel.sh"
 ODIN_SCRIPT_URL="${ODIN_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 
@@ -72,6 +78,8 @@ AWG_DIR="/etc/amnezia/amneziawg"
 AWG_CONF="${AWG_DIR}/${AWG_IF}.conf"
 GRE_IF="gre-odin"
 IPIP_IF="ipip-odin"
+SPF_IF="spf-odin"
+WW_IF="ww-odin"
 
 TUN_IR_IP="10.66.66.1"
 TUN_KH_IP="10.66.66.2"
@@ -120,6 +128,10 @@ WS_CONNECT_IP=""
 WS_PORT="443"
 WS_PATH=""
 WS_USE_TLS="on"
+FAKE_IR_IP=""
+FAKE_KH_IP=""
+SPOOF_CARRIER="gre"
+SPOOF_DIR="reverse"
 MSS="1200"
 IFACE=""
 HIGH_TRAFFIC_TUNE="on"
@@ -329,6 +341,8 @@ set_tunnel_derived_vars() {
         AWG_IF="awg-odin"
         GRE_IF="gre-odin"
         IPIP_IF="ipip-odin"
+        SPF_IF="spf-odin"
+        WW_IF="ww-odin"
         TABLE_KH_OUT="200"
         TABLE_IR_FWD="201"
         PREF_KH_SPORT="90"
@@ -339,6 +353,8 @@ set_tunnel_derived_vars() {
         AWG_IF="awg-odin${TUN_SLOT}"
         GRE_IF="gre-odin${TUN_SLOT}"
         IPIP_IF="ipip-odin${TUN_SLOT}"
+        SPF_IF="spf-odin${TUN_SLOT}"
+        WW_IF="ww-odin${TUN_SLOT}"
         TABLE_KH_OUT="$((300 + TUN_SLOT))"
         TABLE_IR_FWD="$((400 + TUN_SLOT))"
         PREF_KH_SPORT="$((100 + TUN_SLOT * 2))"
@@ -355,6 +371,8 @@ set_tunnel_derived_vars() {
     UDP2RAW_SERVICE="/etc/systemd/system/${UDP2RAW_SERVICE_NAME}"
     WSTUNNEL_SERVICE_NAME="odin-wstunnel-${TUN_NAME}.service"
     WSTUNNEL_SERVICE="/etc/systemd/system/${WSTUNNEL_SERVICE_NAME}"
+    WW_SERVICE_NAME="odin-waterwall-${TUN_NAME}.service"
+    WW_SERVICE="/etc/systemd/system/${WW_SERVICE_NAME}"
 
     if [[ -z "${TUN_IR_IP:-}" || -z "${TUN_KH_IP:-}" ]]; then
         if (( TUN_SLOT == 1 )); then
@@ -510,7 +528,7 @@ other_active_tunnel_uses_fou_port() {
         ktp="$(sed -n 's/^KH_TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         tp="$(sed -n 's/^TUN_PORT="\?\([0-9]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
-        if [[ "$role_f" == "foreign" && ( "$mode_f" == "gue" || "$mode_f" == "gue_udp2raw" || "$mode_f" == "gue_wstunnel" ) && "${en_f:-1}" == "1" ]]; then
+        if [[ "$role_f" == "foreign" && ( "$mode_f" == "gue" || "$mode_f" == "gue_udp2raw" || "$mode_f" == "gue_wstunnel" || "$mode_f" == "spoof_fakeip" ) && "${en_f:-1}" == "1" ]]; then
             if [[ "$ktp" == "$check_port" || "$tp" == "$check_port" ]]; then
                 return 0
             fi
@@ -530,7 +548,7 @@ any_other_tunnel_needs_policy_routing() {
         mode_f="$(sed -n 's/^MODE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         if [[ "${en_f:-1}" != "1" ]]; then continue; fi
-        if [[ "$mode_f" == "wireguard" || "$mode_f" == "amneziawg" || "$mode_f" == "amneziawg_wstunnel" || "$mode_f" == "gre" || "$mode_f" == "ipip" ]]; then
+        if [[ "$mode_f" == "wireguard" || "$mode_f" == "amneziawg" || "$mode_f" == "amneziawg_wstunnel" || "$mode_f" == "gre" || "$mode_f" == "ipip" || "$mode_f" == "spoof_fakeip" ]]; then
             return 0
         fi
         if [[ "$role_f" == "foreign" && ( "$mode_f" == "gue_udp2raw" || "$mode_f" == "gue_wstunnel" ) ]]; then
@@ -632,6 +650,24 @@ tunnel_runtime_state() {
             ;;
         ipip)
             if ip link show dev "$IPIP_IF" >/dev/null 2>&1; then echo "UP (IPIP)"; else echo "DOWN"; fi
+            ;;
+        spoof_fakeip)
+            if [[ "${SPOOF_CARRIER:-gre}" == "faketcp" ]]; then
+                if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$u2r_t" 2>/dev/null; then
+                    echo "UP (SPF-TCP)"
+                else
+                    echo "DOWN"
+                fi
+            else
+                if ip link show dev "$SPF_IF" >/dev/null 2>&1; then echo "UP (SPOOF)"; else echo "DOWN"; fi
+            fi
+            ;;
+        pronet_spoof)
+            if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$WW_SERVICE_NAME" 2>/dev/null && ip link show dev "$WW_IF" >/dev/null 2>&1; then
+                if [[ "${SPOOF_DIR:-reverse}" == "reverse" ]]; then echo "UP (PN-REV)"; else echo "UP (PN-DIR)"; fi
+            else
+                echo "DOWN"
+            fi
             ;;
         *) echo "DOWN" ;;
     esac
@@ -818,6 +854,8 @@ mode_label() {
         amneziawg_wstunnel) echo "AmneziaWG over WS+TLS (Encrypted Anti-DPI + wstunnel CDN)" ;;
         gre)                echo "Raw GRE DSR (Kernel L3 Proto 47 -- Zero UDP Loss)" ;;
         ipip)               echo "Raw IPIP DSR (Kernel L3 Proto 4 -- Minimal Overhead)" ;;
+        spoof_fakeip)       echo "Two-Way Fake-IP Spoof DSR (FakeTCP/AES, GRE, or IPIP)" ;;
+        pronet_spoof)       echo "ProNet TCP IP-Spoofing (WaterWall RawSocket+NFQUEUE, Non-DSR)" ;;
         *)            echo "Not configured" ;;
     esac
 }
@@ -832,6 +870,8 @@ default_mss_for_mode() {
         amneziawg_wstunnel) echo "1200" ;;
         gre)                echo "1340" ;;
         ipip)               echo "1340" ;;
+        spoof_fakeip)       echo "1340" ;;
+        pronet_spoof)       echo "1200" ;;
         *)            echo "1200" ;;
     esac
 }
@@ -1462,6 +1502,123 @@ ensure_wstunnel() {
     rm -rf "$tmpdir"
     log "Installed wstunnel to ${WSTUNNEL_BIN}"
     return 0
+}
+
+ensure_waterwall() {
+    if [[ -x "$WW_BIN" ]]; then
+        return 0
+    fi
+    local cand
+    for cand in /opt/pronet/core/waterwall /usr/local/bin/Waterwall /usr/local/bin/waterwall; do
+        if [[ -x "$cand" ]]; then
+            if [[ "$cand" != "$WW_BIN" ]]; then
+                install -m 755 "$cand" "$WW_BIN"
+            fi
+            return 0
+        fi
+    done
+
+    install_pkgs python3 curl
+    local arch ww_arch pn_arch
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64|amd64)   ww_arch="64"; pn_arch="x64" ;;
+        aarch64|arm64)  ww_arch="arm64"; pn_arch="arm64" ;;
+        *)              die "Unsupported CPU architecture for WaterWall: ${arch}" ;;
+    esac
+
+    # Fast offline extraction if pronet.sh is present locally
+    local pn_file=""
+    for cand in "./pronet.sh" "/root/pronet.sh" "/usr/local/sbin/pronet.sh" "/opt/pronet/pronet.sh"; do
+        if [[ -f "$cand" ]] && grep -q "PRONET_CORE_${pn_arch}" "$cand" 2>/dev/null; then
+            pn_file="$cand"
+            break
+        fi
+    done
+    if [[ -n "$pn_file" ]]; then
+        log "Extracting WaterWall (${pn_arch}) offline from local ${pn_file}..."
+        if python3 - "$pn_file" "$pn_arch" "$WW_BIN" <<'PYEOF'
+import base64, os, sys, zlib
+pn_file, pn_arch, out_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+marker = f"\n: <<'PRONET_CORE_{pn_arch}'\n"
+text = open(pn_file, "r", encoding="utf-8", errors="ignore").read()
+_, sep, tail = text.partition(marker)
+if not sep:
+    sys.exit(1)
+body, sep2, _ = tail.partition(f"\nPRONET_CORE_{pn_arch}\n")
+if not sep2:
+    body = tail.split(f"\nPRONET_CORE_{pn_arch}", 1)[0]
+data = zlib.decompress(base64.b85decode("".join(body.split())))
+with open(out_bin, "wb") as f:
+    f.write(data)
+os.chmod(out_bin, 0o755)
+PYEOF
+        then
+            log "Installed WaterWall from ${pn_file} to ${WW_BIN}"
+            return 0
+        fi
+    fi
+
+    # Online download from official WaterWall GitHub releases (direct + proxy fallback)
+    local tmpdir dl_ok=0 url
+    tmpdir="$(mktemp -d)"
+    local -a urls=(
+        "https://github.com/radkesvat/WaterWall/releases/download/v${WW_VERSION}/Waterwall-linux-${ww_arch}.zip"
+        "https://github.com/radkesvat/WaterWall/releases/download/v${WW_VERSION}/Waterwall-linux-${ww_arch}-gcc.zip"
+        "https://github.com/radkesvat/WaterWall/releases/latest/download/Waterwall-linux-${ww_arch}.zip"
+    )
+    for url in "${urls[@]}"; do
+        log "Downloading WaterWall (${ww_arch}) from ${url}..."
+        if smart_curl -fSL "$url" -o "${tmpdir}/waterwall.zip"; then
+            dl_ok=1
+            break
+        fi
+    done
+
+    if (( dl_ok == 0 )); then
+        warn "Failed to download WaterWall automatically (direct and proxy)."
+        if [[ -t 0 ]]; then
+            local custom_url
+            read -r -p "Enter custom URL for Waterwall zip/binary (or press Enter to abort): " custom_url
+            if [[ -n "$custom_url" ]]; then
+                if smart_curl -fSL "$custom_url" -o "${tmpdir}/waterwall.zip"; then
+                    dl_ok=1
+                fi
+            fi
+        fi
+    fi
+
+    if (( dl_ok == 0 )); then
+        rm -rf "$tmpdir"
+        err "Copy WaterWall binary manually to ${WW_BIN} (chmod +x) or place pronet.sh in /root/pronet.sh and re-run."
+        return 1
+    fi
+
+    if python3 - "${tmpdir}/waterwall.zip" "$WW_BIN" <<'PYEOF'
+import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+if zipfile.is_zipfile(src):
+    with zipfile.ZipFile(src, "r") as zf:
+        cand = [n for n in zf.namelist() if os.path.basename(n).lower() in ("waterwall", "waterwall-linux-64", "waterwall-linux-arm64") and not n.endswith("/")]
+        if not cand:
+            cand = [n for n in zf.namelist() if not n.endswith("/") and "waterwall" in os.path.basename(n).lower()]
+        if not cand:
+            sys.exit(1)
+        with zf.open(cand[0]) as fin, open(dst, "wb") as fout:
+            fout.write(fin.read())
+else:
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        fout.write(fin.read())
+os.chmod(dst, 0o755)
+PYEOF
+    then
+        rm -rf "$tmpdir"
+        log "Installed WaterWall to ${WW_BIN}"
+        return 0
+    fi
+    rm -rf "$tmpdir"
+    err "Failed to extract WaterWall binary."
+    return 1
 }
 
 ensure_wireguard() {
@@ -2104,6 +2261,10 @@ reset_tunnel_vars() {
     WS_PORT="443"
     WS_PATH=""
     WS_USE_TLS="on"
+    FAKE_IR_IP=""
+    FAKE_KH_IP=""
+    SPOOF_CARRIER="gre"
+    SPOOF_DIR="reverse"
     MSS="1200"
     IFACE=""
     IR_PRIV=""; IR_PUB=""; KH_PRIV=""; KH_PUB=""; PSK=""
@@ -2138,6 +2299,10 @@ WS_CONNECT_IP="${WS_CONNECT_IP}"
 WS_PORT="${WS_PORT}"
 WS_PATH="${WS_PATH}"
 WS_USE_TLS="${WS_USE_TLS}"
+FAKE_IR_IP="${FAKE_IR_IP}"
+FAKE_KH_IP="${FAKE_KH_IP}"
+SPOOF_CARRIER="${SPOOF_CARRIER}"
+SPOOF_DIR="${SPOOF_DIR}"
 MSS="${MSS}"
 IFACE="${IFACE}"
 HIGH_TRAFFIC_TUNE="${HIGH_TRAFFIC_TUNE}"
@@ -2216,6 +2381,10 @@ WS_CONNECT_IP=${WS_CONNECT_IP}
 WS_PORT=${WS_PORT}
 WS_PATH=${WS_PATH}
 WS_USE_TLS=${WS_USE_TLS}
+FAKE_IR_IP=${FAKE_IR_IP}
+FAKE_KH_IP=${FAKE_KH_IP}
+SPOOF_CARRIER=${SPOOF_CARRIER}
+SPOOF_DIR=${SPOOF_DIR}
 MSS=${MSS}
 IR_PUB=${IR_PUB}
 KH_PRIV=${KH_PRIV}
@@ -2280,6 +2449,10 @@ decode_setup_token() {
             WS_PORT)       WS_PORT="$v" ;;
             WS_PATH)       WS_PATH="$v" ;;
             WS_USE_TLS)    WS_USE_TLS="$v" ;;
+            FAKE_IR_IP)    FAKE_IR_IP="$v" ;;
+            FAKE_KH_IP)    FAKE_KH_IP="$v" ;;
+            SPOOF_CARRIER) SPOOF_CARRIER="$v" ;;
+            SPOOF_DIR)     SPOOF_DIR="$v" ;;
             MSS)           MSS="$v" ;;
             IR_PUB)      IR_PUB="$v" ;;
             KH_PRIV)     KH_PRIV="$v" ;;
@@ -2298,7 +2471,7 @@ decode_setup_token() {
         esac
     done <<< "$decoded"
 
-    [[ "$MODE" == "gue" || "$MODE" == "gue_udp2raw" || "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]] || return 1
+    [[ "$MODE" == "gue" || "$MODE" == "gue_udp2raw" || "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" || "$MODE" == "spoof_fakeip" || "$MODE" == "pronet_spoof" ]] || return 1
     valid_ipv4 "$IR_IP" || return 1
     valid_ipv4 "$KH_IP" || return 1
     valid_ports_list "$PORTS" || return 1
@@ -2624,6 +2797,27 @@ stop_wstunnel_service() {
     fi
 }
 
+stop_waterwall_service() {
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        systemctl stop "$WW_SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl disable "$WW_SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+    rm -f "$WW_SERVICE"
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${WW_IF:-}" ]] && ip link show dev "$WW_IF" >/dev/null 2>&1; then
+        ip link set dev "$WW_IF" down 2>/dev/null || true
+        ip link del dev "$WW_IF" 2>/dev/null || true
+    fi
+    if [[ -n "${TUN_SLOT:-}" ]]; then
+        iptables -t filter -S INPUT 2>/dev/null \
+            | grep -F "192.0.2.${TUN_SLOT}/32" \
+            | sed 's/^-A /-D /' \
+            | xargs -r -L1 iptables -t filter 2>/dev/null || true
+    fi
+}
+
 stop_wg_interfaces() {
     if [[ -n "$WG_IF" ]] && ip link show dev "$WG_IF" >/dev/null 2>&1; then
         if command -v wg-quick >/dev/null 2>&1 && [[ -f "$WG_CONF" ]]; then
@@ -2647,6 +2841,10 @@ stop_wg_interfaces() {
         ip link set dev "$IPIP_IF" down 2>/dev/null || true
         ip link del dev "$IPIP_IF" 2>/dev/null || true
     fi
+    if [[ -n "$SPF_IF" ]] && ip link show dev "$SPF_IF" >/dev/null 2>&1; then
+        ip link set dev "$SPF_IF" down 2>/dev/null || true
+        ip link del dev "$SPF_IF" 2>/dev/null || true
+    fi
 }
 
 teardown_runtime() {
@@ -2658,6 +2856,7 @@ teardown_runtime() {
     fi
     stop_udp2raw_service
     stop_wstunnel_service
+    stop_waterwall_service
     stop_wg_interfaces
     cleanup_tunnel_policy_rules
 
@@ -2849,6 +3048,340 @@ bring_up_awg() {
     else
         die "Neither amneziawg kernel module nor amneziawg-go binary is available."
     fi
+}
+
+apply_pronet_spoof_common() {
+    local role_now="$1"
+    install_pkgs python3 iptables ip ss
+    ensure_waterwall || die "WaterWall binary installation failed."
+
+    local ww_dir="${CONF_DIR}/waterwall/${TUN_NAME}"
+    mkdir -p "${ww_dir}/logs"
+    chmod 700 "$ww_dir"
+
+    backup_sysctl_keys \
+        net.ipv4.conf.all.rp_filter \
+        net.ipv4.conf.default.rp_filter \
+        "net.ipv4.conf.${IFACE}.rp_filter"
+
+    sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+    sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
+    sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=0" >/dev/null
+
+    local secret_key="${RAW_KEY}"
+    if (( ${#secret_key} != 32 )); then
+        secret_key="$(printf '%s' "${secret_key}00000000000000000000000000000000" | cut -c1-32)"
+    fi
+
+    python3 - "$ww_dir" "$role_now" "$TUN_NAME" "$TUN_SLOT" "$WW_IF" \
+        "$IR_IP" "$KH_IP" "$FAKE_IR_IP" "$FAKE_KH_IP" \
+        "$TUN_IR_IP" "$TUN_KH_IP" "$PORTS" "$RAW_PORT" "$secret_key" \
+        "${SPOOF_DIR:-reverse}" "$IPT_COMMENT" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+(ww_dir, role, tun_name, slot_s, ww_if,
+ ir_ip, kh_ip, fake_ir, fake_kh,
+ tun_ir, tun_kh, ports_s, base_port_s, password,
+ spoof_dir, ipt_comment) = sys.argv[1:17]
+
+slot = int(slot_s)
+base_port = int(base_port_s)
+reverse = (spoof_dir == "reverse")
+profile = "spoof-reverse" if reverse else "spoof-direct"
+ports = [int(p.strip()) for p in ports_s.split(",") if p.strip()]
+ww_path = Path(ww_dir)
+
+def node(name, kind, settings=None, nxt=None):
+    v = {"name": name, "type": kind, "settings": settings or {}}
+    if nxt:
+        v["next"] = nxt
+    return v
+
+def crypto(pw, salt):
+    return {"algorithm": "chacha20-poly1305", "password": pw, "salt": salt, "kdf-iterations": 20000}
+
+def tcp(address, port, source=None, local_backend=False):
+    s = {"address": address, "port": port, "nodelay": True,
+         "large-recv-buffer": 131072 if local_backend else False,
+         "large-send-buffer": False}
+    if source:
+        s["source-ip"] = source
+    return s
+
+def mux_settings(client=False, connections=2):
+    s = {
+        "parent-write-buffer-pause-threshold": 2097152,
+        "parent-write-buffer-resume-threshold": 1572864,
+        "parent-write-buffer-limit": 16777216,
+        "child-buffer-limit": 134217728,
+        "parent-buffer-limit": 268435456,
+    }
+    if client:
+        s.update({"mode": "fixed-connections-count", "per-worker-connections-count": connections})
+    return s
+
+if role == "iran":
+    own_tun, peer_tun = tun_ir, tun_kh
+    own_real, peer_real = ir_ip, kh_ip
+    own_spoof, peer_spoof = fake_ir, fake_kh
+else:
+    own_tun, peer_tun = tun_kh, tun_ir
+    own_real, peer_real = kh_ip, ir_ip
+    own_spoof, peer_spoof = fake_kh, fake_ir
+
+link_nodes = [
+    node("tun", "TunDevice", {
+        "device-name": ww_if,
+        "device-ip": f"{own_tun}/30",
+        "device-mtu": 1280,
+        "gso": False,
+        "route-table": "off",
+    }, "rewrite"),
+    node("rewrite", "IpOverrider", {
+        "up": {"source-ip": {"ipv4": own_spoof}, "dest-ip": {"ipv4": peer_real}},
+        "down": {"source-ip": {"ipv4": peer_tun}, "dest-ip": {"ipv4": own_tun}},
+    }, "raw"),
+    node("raw", "RawSocket", {
+        "capture-filter-mode": "source-ip",
+        "capture-ips": [f"192.0.2.{slot}/32"],
+        "bypass-conntrack": False,
+        "skip-sysctl": True,
+        "dont-capture-protocols": [x for x in range(256) if x != 6],
+    }),
+]
+
+fw_nodes = []
+carrier_ports = []
+for i, p in enumerate(ports):
+    cport = base_port + i
+    carrier_ports.append(cport)
+    def n(name, kind, settings=None, nxt=None):
+        return node(f"p{i}-{name}", kind, settings, f"p{i}-{nxt}" if nxt else None)
+    enc = crypto(password, f"ww-14696-{profile}-{i}")
+    if role == "iran":
+        user = n("users", "TcpListener", tcp("0.0.0.0", p), "mux")
+        mux = n("mux", "MuxClient", mux_settings(True, 2), "app-bridge" if reverse else "enc")
+        if not reverse:
+            fw_nodes += [
+                user, mux,
+                n("enc", "EncryptionClient", enc, "out"),
+                n("out", "TcpConnector", tcp(tun_kh, cport, tun_ir)),
+            ]
+        else:
+            rev = {"reverse-secret": password, "reverse-secret-length": 640}
+            incoming = tcp(tun_ir, cport)
+            incoming["whitelist"] = [f"{tun_kh}/32"]
+            fw_nodes += [
+                user, mux,
+                n("app-bridge", "Bridge", {"pair": f"p{i}-reverse-bridge"}),
+                n("reverse-bridge", "Bridge", {"pair": f"p{i}-app-bridge"}),
+                n("in", "TcpListener", incoming, "enc"),
+                n("enc", "EncryptionServer", enc, "reverse"),
+                n("reverse", "ReverseServer", rev, "reverse-bridge"),
+            ]
+    else:
+        backend = n("backend", "TcpConnector", tcp("127.0.0.1", p, local_backend=True))
+        demux = n("demux", "MuxServer", mux_settings(), "backend")
+        if not reverse:
+            incoming = tcp(tun_kh, cport)
+            incoming["whitelist"] = [f"{tun_ir}/32"]
+            fw_nodes += [
+                n("in", "TcpListener", incoming, "enc"),
+                n("enc", "EncryptionServer", enc, "demux"),
+                demux, backend,
+            ]
+        else:
+            rev = {"reverse-secret": password, "reverse-secret-length": 640}
+            fw_nodes += [
+                n("app-bridge", "Bridge", {"pair": f"p{i}-reverse-bridge"}, "demux"),
+                demux, backend,
+                n("reverse-bridge", "Bridge", {"pair": f"p{i}-app-bridge"}, "reverse"),
+                n("reverse", "ReverseClient", dict(rev, **{"minimum-unused": 4}), "enc"),
+                n("enc", "EncryptionClient", enc, "out"),
+                n("out", "TcpConnector", tcp(tun_ir, cport, tun_kh)),
+            ]
+
+def wjson(fname, obj):
+    fp = ww_path / fname
+    fp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    os.chmod(fp, 0o600)
+
+wjson("link.json", {"name": f"{tun_name}-{role}-link", "config-version": 100, "nodes": link_nodes})
+wjson("forward.json", {"name": f"{tun_name}-{role}-forward", "config-version": 100, "nodes": fw_nodes})
+wjson("core.json", {
+    "log": {"path": "logs/", "core": {"loglevel": "INFO", "console": True}, "network": {"loglevel": "WARN", "console": True}},
+    "misc": {"workers": 2, "ram-profile": "client-larger", "mtu": 1280, "tcp-tune": False, "try-enabling-bbr": False, "splice": False},
+    "configs": ["link.json", "forward.json"],
+})
+wjson("meta.json", {
+    "tun_name": tun_name, "role": role, "slot": slot, "ww_if": ww_if,
+    "own_real": own_real, "peer_real": peer_real,
+    "own_spoof": own_spoof, "peer_spoof": peer_spoof,
+    "reverse": reverse, "carrier_ports": carrier_ports,
+    "ipt_comment": ipt_comment,
+})
+PYEOF
+
+    cat > "${ww_dir}/runner.py" <<'PYRUNNER'
+#!/usr/bin/env python3
+import json, os, shlex, signal, subprocess, sys, time
+from pathlib import Path
+
+ww_dir = Path(sys.argv[1])
+ww_bin = sys.argv[2]
+meta = json.loads((ww_dir / "meta.json").read_text(encoding="utf-8"))
+
+role = meta["role"]
+slot = meta["slot"]
+ww_if = meta["ww_if"]
+own_real = meta["own_real"]
+peer_real = meta["peer_real"]
+own_spoof = meta["own_spoof"]
+peer_spoof = meta["peer_spoof"]
+reverse = meta["reverse"]
+carrier_ports = meta["carrier_ports"]
+comment = meta["ipt_comment"]
+server_side = ((role == "iran") == reverse)
+testnet_ip = f"192.0.2.{slot}/32"
+
+def run(*cmd, check=False):
+    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+def input_rules():
+    return [shlex.split(x) for x in run("iptables-save", "-t", "filter").stdout.splitlines() if x.startswith("-A INPUT ")]
+
+def cleanup_all():
+    for table in ("filter", "nat"):
+        out = run("iptables-save", "-t", table).stdout.splitlines()
+        for line in out:
+            if not line.startswith("-A "):
+                continue
+            parts = shlex.split(line)
+            if "--comment" in parts and parts[parts.index("--comment") + 1] == comment:
+                run("iptables", "-w", "5", "-t", table, "-D", *parts[1:])
+            elif table == "filter" and "-s" in parts and parts[parts.index("-s") + 1] == testnet_ip:
+                run("iptables", "-w", "5", "-t", "filter", "-D", *parts[1:])
+
+def build_dispatch_specs(queue_num):
+    flag = "--dport" if server_side else "--sport"
+    specs = []
+    for cp in carrier_ports:
+        specs.append([
+            "-s", f"{peer_spoof}/32", "-d", f"{own_real}/32",
+            "-p", "tcp", flag, str(cp),
+            "-m", "comment", "--comment", comment,
+            "-j", "NFQUEUE", "--queue-num", str(queue_num), "--queue-bypass"
+        ])
+    return specs
+
+def build_nat_specs():
+    flag = "--sport" if server_side else "--dport"
+    specs = []
+    for cp in carrier_ports:
+        specs.append([
+            "-s", f"{own_spoof}/32", "-d", f"{peer_real}/32",
+            "-p", "tcp", flag, str(cp),
+            "-m", "comment", "--comment", comment,
+            "-j", "ACCEPT"
+        ])
+    return specs
+
+def ensure_dispatch(queue_num):
+    for spec in build_dispatch_specs(queue_num):
+        if run("iptables", "-w", "5", "-C", "INPUT", *spec).returncode != 0:
+            run("iptables", "-w", "5", "-I", "INPUT", "1", *spec)
+
+stop = False
+def on_sig(*_):
+    global stop
+    stop = True
+
+signal.signal(signal.SIGTERM, on_sig)
+signal.signal(signal.SIGINT, on_sig)
+
+cleanup_all()
+for nspec in build_nat_specs():
+    run("iptables", "-w", "5", "-t", "nat", "-I", "POSTROUTING", "1", *nspec)
+
+old_rules = input_rules()
+proc = subprocess.Popen([ww_bin], cwd=str(ww_dir))
+queue_num = None
+
+try:
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline and not stop:
+        if proc.poll() is not None:
+            sys.exit(proc.returncode or 1)
+        if run("ip", "-4", "addr", "show", ww_if).returncode == 0:
+            v6 = Path(f"/proc/sys/net/ipv6/conf/{ww_if}/disable_ipv6")
+            if v6.exists():
+                try:
+                    v6.write_text("1")
+                except OSError:
+                    pass
+            cur = input_rules()
+            for r in cur:
+                if r not in old_rules and "--queue-num" in r and "-s" in r and r[r.index("-s") + 1] == testnet_ip:
+                    queue_num = r[r.index("--queue-num") + 1]
+                    break
+            if queue_num is None:
+                for r in cur:
+                    if "--queue-num" in r and "-s" in r and r[r.index("-s") + 1] == testnet_ip:
+                        queue_num = r[r.index("--queue-num") + 1]
+                        break
+            if queue_num is not None:
+                ensure_dispatch(queue_num)
+                print(f"[INFO] ProNet/WaterWall {ww_if} active (NFQUEUE={queue_num}, dir={'reverse' if reverse else 'direct'})", flush=True)
+                break
+        time.sleep(0.15)
+
+    if queue_num is None and not stop:
+        print("[ERROR] Timed out waiting for WaterWall TUN/NFQUEUE initialization.", file=sys.stderr, flush=True)
+        sys.exit(1)
+
+    next_check = time.monotonic() + 10.0
+    while not stop and proc.poll() is None:
+        time.sleep(0.25)
+        if time.monotonic() >= next_check:
+            ensure_dispatch(queue_num)
+            next_check = time.monotonic() + 10.0
+finally:
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    cleanup_all()
+PYRUNNER
+    chmod 700 "${ww_dir}/runner.py"
+
+    cat > "$WW_SERVICE" <<EOF
+[Unit]
+Description=Odin Tunnel [${TUN_NAME}] ProNet/WaterWall TCP IP-Spoofing (${role_now})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${ww_dir}/runner.py ${ww_dir} ${WW_BIN}
+LimitNOFILE=1048576
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$WW_SERVICE_NAME"
+    sleep 2
+    if ! systemctl is-active --quiet "$WW_SERVICE_NAME"; then
+        err "${WW_SERVICE_NAME} failed to start. Check: journalctl -u ${WW_SERVICE_NAME} -n 25"
+        return 1
+    fi
+    return 0
 }
 
 apply_iran() {
@@ -3061,6 +3594,109 @@ apply_iran() {
 
             setup_iran_policy_route "$tun_dev"
             ;;
+
+        spoof_fakeip)
+            local tun_dev="$SPF_IF" carrier="${SPOOF_CARRIER:-gre}" ip_proto kmod mtu break_spf_ir=0
+            local f_ir="${FAKE_IR_IP:-$IR_IP}" f_kh="${FAKE_KH_IP:-$target_hop}"
+            if [[ "$carrier" == "faketcp" ]]; then
+                install_pkgs ipvsadm
+                ensure_udp2raw || die "udp2raw setup failed."
+                modprobe ip_vs || die "Failed to load kernel module: ip_vs"
+                modprobe ip_vs_rr || die "Failed to load kernel module: ip_vs_rr"
+
+                backup_sysctl_keys                     net.ipv4.ip_forward                     net.ipv4.vs.conntrack                     net.ipv4.conf.all.route_localnet                     "net.ipv4.conf.${IFACE}.route_localnet"
+
+                sysctl -w net.ipv4.ip_forward=1 >/dev/null
+                if [[ -e /proc/sys/net/ipv4/vs/conntrack ]]; then
+                    sysctl -w net.ipv4.vs.conntrack=0 >/dev/null
+                fi
+                sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null
+                sysctl -w "net.ipv4.conf.${IFACE}.route_localnet=1" >/dev/null
+
+                # Redirect local GUE UDP to local udp2raw client
+                iptables -t nat -I OUTPUT 1 -d "$target_hop" -p udp --dport "$TUN_PORT"                     -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "127.0.0.1:${TUN_PORT}"
+                iptables -I INPUT 1 -i lo -p udp --dport "$TUN_PORT"                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+                # Two-way Fake-IP Spoofing on outer FakeTCP: (IR_IP -> FAKE_KH_IP:RAW_PORT) => (FAKE_IR_IP -> target_hop:RAW_PORT)
+                if [[ "$f_kh" != "$target_hop" ]]; then
+                    iptables -t nat -I OUTPUT 1 -s "$IR_IP" -d "$f_kh" -p tcp --dport "$RAW_PORT"                         -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "${target_hop}:${RAW_PORT}"
+                fi
+                if [[ "$f_ir" != "$IR_IP" ]]; then
+                    iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$target_hop" -p tcp --dport "$RAW_PORT"                         -m comment --comment "$IPT_COMMENT" -j SNAT --to-source "$f_ir"
+                fi
+                iptables -I OUTPUT 1 -d "$target_hop" -p tcp --dport "$RAW_PORT"                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+                if command -v ethtool >/dev/null 2>&1; then
+                    ethtool -K "$IFACE" tx off gso off tso off >/dev/null 2>&1 || true
+                fi
+
+                write_udp2raw_service "${UDP2RAW_BIN} -c -l 127.0.0.1:${TUN_PORT} -r ${f_kh}:${RAW_PORT} -k ${RAW_KEY} --raw-mode faketcp --cipher-mode aes128cbc --auth-mode hmac_sha1 -a"
+
+                for port in "${plist[@]}"; do
+                    for p in "${protos[@]}"; do
+                        flag="-t"
+                        [[ "$p" == "udp" ]] && flag="-u"
+
+                        iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$port"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$port"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$port"                             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+                        ipvsadm -D "$flag" "${IR_IP}:${port}" 2>/dev/null || true
+                        ipvsadm -A "$flag" "${IR_IP}:${port}" -s rr
+                        ipvsadm -a "$flag" "${IR_IP}:${port}" -r "${target_hop}:${port}" -i --tun-type gue --tun-port "$TUN_PORT"                             || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
+                    done
+                done
+                break_spf_ir=1
+            elif [[ "$carrier" == "ipip" ]]; then
+                ip_proto="4"; kmod="ipip"; mtu="1460"
+            else
+                carrier="gre"; ip_proto="47"; kmod="ip_gre"; mtu="1450"
+            fi
+            if [[ "$break_spf_ir" == "0" ]]; then
+            modprobe "$kmod" || die "Failed to load kernel module: ${kmod}"
+            ip link del dev "$tun_dev" 2>/dev/null || true
+            # Receive packets from Foreign with spoofed src=FAKE_KH_IP -> dst=IR_IP
+            ip link add "$tun_dev" type "$carrier" local "$IR_IP" remote "$f_kh" ttl 255                 || die "Failed to create Fake-IP ${carrier^^} interface ${tun_dev}."
+            ip addr add "${TUN_IR_IP}/${TUN_CIDR}" dev "$tun_dev"
+            ip link set dev "$tun_dev" mtu "$mtu" up
+
+            backup_sysctl_keys                 net.ipv4.ip_forward                 net.ipv4.conf.all.rp_filter                 net.ipv4.conf.default.rp_filter                 "net.ipv4.conf.${IFACE}.rp_filter"                 "net.ipv4.conf.${tun_dev}.rp_filter"
+
+            sysctl -w net.ipv4.ip_forward=1 >/dev/null
+            sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+            sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
+            sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=0" >/dev/null
+            sysctl -w "net.ipv4.conf.${tun_dev}.rp_filter=0" >/dev/null
+
+            # Rewrite outer TX packet: (IR_IP -> FAKE_KH_IP) => (FAKE_IR_IP -> target_hop)
+            if [[ "$f_kh" != "$target_hop" ]]; then
+                iptables -t nat -I OUTPUT 1 -s "$IR_IP" -d "$f_kh" -p "$ip_proto"                     -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "$target_hop"
+            fi
+            if [[ "$f_ir" != "$IR_IP" ]]; then
+                iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$target_hop" -p "$ip_proto"                     -m comment --comment "$IPT_COMMENT" -j SNAT --to-source "$f_ir"
+            fi
+            iptables -I INPUT 1 -p "$ip_proto" -s "$f_kh"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            iptables -I OUTPUT 1 -p "$ip_proto" -d "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+            for port in "${plist[@]}"; do
+                for p in "${protos[@]}"; do
+                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                done
+            done
+
+            if command -v ethtool >/dev/null 2>&1; then
+                ethtool -K "$IFACE" tx off gso off tso off >/dev/null 2>&1 || true
+            fi
+
+            setup_iran_policy_route "$tun_dev"
+            fi
+            ;;
+
+        pronet_spoof)
+            apply_pronet_spoof_common "iran"
+            ;;
         *)
             die "Unknown tunnel mode: ${MODE}"
             ;;
@@ -3253,6 +3889,90 @@ apply_foreign() {
             sysctl -w "net.ipv4.conf.${decaps_if}.rp_filter=0" >/dev/null
             sysctl -w "net.ipv4.conf.${decaps_if}.accept_local=1" >/dev/null
             ;;
+
+        spoof_fakeip)
+            local carrier="${SPOOF_CARRIER:-gre}" ip_proto kmod mtu break_spf_kh=0
+            local f_ir="${FAKE_IR_IP:-$peer_src}" f_kh="${FAKE_KH_IP:-$KH_IP}"
+            if [[ "$carrier" == "faketcp" ]]; then
+                decaps_if="tunl0"
+                modprobe ipip || die "Failed to load kernel module: ipip"
+                modprobe fou || die "Failed to load kernel module: fou"
+                ip link set dev tunl0 up
+                if ! ip fou show 2>/dev/null | grep -qE "port ${TUN_PORT}([[:space:]]|$)"; then
+                    ip fou add port "$TUN_PORT" gue || die "Failed to create GUE listener on UDP ${TUN_PORT}."
+                fi
+                backup_sysctl_keys net.ipv4.conf.tunl0.rp_filter net.ipv4.conf.tunl0.accept_local
+                sysctl -w net.ipv4.conf.tunl0.rp_filter=0 >/dev/null
+                sysctl -w net.ipv4.conf.tunl0.accept_local=1 >/dev/null
+
+                ensure_udp2raw || die "udp2raw setup failed."
+                if [[ -z "${RELAY_IP:-}" ]]; then
+                    setup_foreign_bypass_route "tcp" "$RAW_PORT"
+                    iptables -t mangle -I OUTPUT 1 -s "$KH_IP" -d "$f_ir" -p tcp --sport "$RAW_PORT"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_KH_OUT"
+                    if [[ "$f_ir" != "$IR_IP" ]]; then
+                        iptables -t mangle -I OUTPUT 1 -d "$IR_IP" -p tcp --sport "$RAW_PORT"                             -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_KH_OUT"
+                    fi
+                fi
+
+                # Two-way Fake-IP Spoofing on outer FakeTCP: (KH_IP:RAW_PORT -> FAKE_IR_IP) => (FAKE_KH_IP:RAW_PORT -> peer_src)
+                if [[ "$f_ir" != "$peer_src" ]]; then
+                    iptables -t nat -I OUTPUT 1 -s "$KH_IP" -d "$f_ir" -p tcp --sport "$RAW_PORT"                         -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "$peer_src"
+                fi
+                if [[ "$f_kh" != "$KH_IP" ]]; then
+                    iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$peer_src" -p tcp --sport "$RAW_PORT"                         -m comment --comment "$IPT_COMMENT" -j SNAT --to-source "$f_kh"
+                fi
+                iptables -I INPUT 1 -i lo -p udp --dport "$TUN_PORT"                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                iptables -I INPUT 1 -p tcp -s "$f_ir" --dport "$RAW_PORT"                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                iptables -I OUTPUT 1 -d "$peer_src" -p tcp --sport "$RAW_PORT"                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+                write_udp2raw_service "${UDP2RAW_BIN} -s -l ${KH_IP}:${RAW_PORT} -r 127.0.0.1:${TUN_PORT} -k ${RAW_KEY} --raw-mode faketcp --cipher-mode aes128cbc --auth-mode hmac_sha1 -a"
+                break_spf_kh=1
+            elif [[ "$carrier" == "ipip" ]]; then
+                decaps_if="$SPF_IF"; ip_proto="4"; kmod="ipip"; mtu="1460"
+            else
+                decaps_if="$SPF_IF"; carrier="gre"; ip_proto="47"; kmod="ip_gre"; mtu="1450"
+            fi
+            if [[ "$break_spf_kh" == "0" ]]; then
+            modprobe "$kmod" || die "Failed to load kernel module: ${kmod}"
+
+            if [[ -z "${RELAY_IP:-}" ]]; then
+                setup_foreign_bypass_route "" ""
+                # Mark BEFORE nat OUTPUT rewrites dst from FAKE_IR_IP -> IR_IP so re-route hits TABLE_KH_OUT
+                iptables -t mangle -I OUTPUT 1 -s "$KH_IP" -d "$f_ir" -p "$ip_proto"                     -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_KH_OUT"
+                if [[ "$f_ir" != "$IR_IP" ]]; then
+                    iptables -t mangle -I OUTPUT 1 -d "$IR_IP" -p "$ip_proto"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_KH_OUT"
+                fi
+            fi
+
+            # Rewrite outer TX packet: (KH_IP -> FAKE_IR_IP) => (FAKE_KH_IP -> peer_src)
+            if [[ "$f_ir" != "$peer_src" ]]; then
+                iptables -t nat -I OUTPUT 1 -s "$KH_IP" -d "$f_ir" -p "$ip_proto"                     -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "$peer_src"
+            fi
+            if [[ "$f_kh" != "$KH_IP" ]]; then
+                iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$peer_src" -p "$ip_proto"                     -m comment --comment "$IPT_COMMENT" -j SNAT --to-source "$f_kh"
+            fi
+            iptables -I INPUT 1 -p "$ip_proto" -s "$f_ir"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            iptables -I OUTPUT 1 -p "$ip_proto" -d "$peer_src"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+            ip link del dev "$decaps_if" 2>/dev/null || true
+            # Receive packets from Iran with spoofed src=FAKE_IR_IP -> dst=KH_IP
+            ip link add "$decaps_if" type "$carrier" local "$KH_IP" remote "$f_ir" ttl 255                 || die "Failed to create Fake-IP ${carrier^^} interface ${decaps_if}."
+            ip addr add "${TUN_KH_IP}/${TUN_CIDR}" dev "$decaps_if"
+            ip link set dev "$decaps_if" mtu "$mtu" up
+
+            backup_sysctl_keys "net.ipv4.conf.${decaps_if}.rp_filter" "net.ipv4.conf.${decaps_if}.accept_local"
+            sysctl -w "net.ipv4.conf.${decaps_if}.rp_filter=0" >/dev/null
+            sysctl -w "net.ipv4.conf.${decaps_if}.accept_local=1" >/dev/null
+            fi
+            ;;
+
+        pronet_spoof)
+            apply_pronet_spoof_common "foreign"
+            apply_high_traffic_tuning "foreign"
+            log "Odin Tunnel [${TUN_NAME}] (Foreign ProNet TCP Spoof) applied: $(mode_label "$MODE") | Dir: ${SPOOF_DIR:-reverse} | FakeIR=${FAKE_IR_IP} FakeKH=${FAKE_KH_IP} | CarrierTCP=${RAW_PORT} | Ports: ${PORTS}"
+            check_foreign_listeners
+            return 0
+            ;;
         *)
             die "Unknown tunnel mode: ${MODE}"
             ;;
@@ -3303,13 +4023,18 @@ apply_relay() {
     sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
     sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=0" >/dev/null
 
-    if [[ "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
-        local ip_proto="47"
-        [[ "$MODE" == "ipip" ]] && ip_proto="4"
-        iptables -t nat -I PREROUTING 1 -i "$IFACE" -s "$IR_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "$KH_IP"
+    if [[ "$MODE" == "gre" || "$MODE" == "ipip" || "$MODE" == "spoof_fakeip" ]]; then
+        local ip_proto="47" src_match="$IR_IP"
+        if [[ "$MODE" == "ipip" || ( "$MODE" == "spoof_fakeip" && "${SPOOF_CARRIER:-gre}" == "ipip" ) ]]; then
+            ip_proto="4"
+        fi
+        if [[ "$MODE" == "spoof_fakeip" && -n "${FAKE_IR_IP:-}" ]]; then
+            src_match="$FAKE_IR_IP"
+        fi
+        iptables -t nat -I PREROUTING 1 -i "$IFACE" -s "$src_match" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "$KH_IP"
         iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$KH_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j MASQUERADE
-        iptables -I FORWARD 1 -s "$IR_IP" -d "$KH_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
-        iptables -I FORWARD 1 -s "$KH_IP" -d "$IR_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+        iptables -I FORWARD 1 -s "$src_match" -d "$KH_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+        iptables -I FORWARD 1 -s "$KH_IP" -d "$src_match" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
         fwd_proto="proto-${ip_proto}"; fwd_port="raw"
     else
         local fwd_proto="udp" fwd_port="$KH_TUN_PORT"
@@ -3468,6 +4193,7 @@ ensure_live_foreign_tcpmss() {
                 gue|gue_udp2raw|gue_wstunnel)  decaps_if="tunl0" ;;
                 gre)                           decaps_if="$GRE_IF" ;;
                 ipip)                          decaps_if="$IPIP_IF" ;;
+                spoof_fakeip)                  decaps_if="$([[ "${SPOOF_CARRIER:-gre}" == "faketcp" ]] && echo "tunl0" || echo "$SPF_IF")" ;;
                 *)                             continue ;;
             esac
             [[ -n "$decaps_if" ]] && ip link show dev "$decaps_if" >/dev/null 2>&1 || continue
@@ -3569,7 +4295,7 @@ EOF
         enable_nic_rps "$dev"
     fi
     local tdev
-    for tdev in $(ip -o link show 2>/dev/null | awk -F': ' '/awg-odin|wg-odin|gre-odin|ipip-odin|tunl0/{print $2}'); do
+    for tdev in $(ip -o link show 2>/dev/null | awk -F': ' '/awg-odin|wg-odin|gre-odin|ipip-odin|spf-odin|tunl0/{print $2}'); do
         if [[ -n "$tdev" ]] && ip link show dev "$tdev" >/dev/null 2>&1; then
             ip link set dev "$tdev" txqueuelen 5000 2>/dev/null || true
         fi
@@ -3742,9 +4468,11 @@ prompt_mode() {
     printf '  6) AmneziaWG WS+TLS    (Encrypted Anti-DPI + wstunnel CDN + Clean IP)\n'
     printf '  7) Raw GRE DSR         (Kernel L3 Proto 47 -- Zero UDP loss, highest speed)\n'
     printf '  8) Raw IPIP DSR        (Kernel L3 Proto 4 -- Minimal overhead, zero UDP loss)\n'
+    printf '  9) Fake-IP Spoof DSR   (Blackout DSR: FakeTCP/AES, GRE, or IPIP + Fake IPs)\n'
+    printf ' 10) ProNet TCP Spoof    (WaterWall RawSocket+NFQUEUE -- Full Blackout Non-DSR)\n'
     local choice
     while true; do
-        read -r -p "Choose mode [1-8]: " choice
+        read -r -p "Choose mode [1-10]: " choice
         case "$choice" in
             1) MODE="gue"; return 0 ;;
             2) MODE="gue_udp2raw"; return 0 ;;
@@ -3754,7 +4482,9 @@ prompt_mode() {
             6) MODE="amneziawg_wstunnel"; return 0 ;;
             7) MODE="gre"; return 0 ;;
             8) MODE="ipip"; return 0 ;;
-            *) err "Invalid choice. Enter 1 through 8." ;;
+            9) MODE="spoof_fakeip"; return 0 ;;
+           10) MODE="pronet_spoof"; return 0 ;;
+            *) err "Invalid choice. Enter 1 through 10." ;;
         esac
     done
 }
@@ -3911,11 +4641,11 @@ wizard_iran() {
             fi
             err "Invalid port."
         done
-    elif [[ "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
+    elif [[ "$MODE" == "gre" || "$MODE" == "ipip" || "$MODE" == "spoof_fakeip" || "$MODE" == "pronet_spoof" ]]; then
         TUN_PORT="5555"
         IR_TUN_PORT="5555"
         KH_TUN_PORT="5555"
-        log "${MODE^^} is a raw IP protocol (no UDP/TCP tunnel port needed)."
+        log "${MODE^^} uses raw IP encapsulation (no UDP/TCP tunnel port needed)."
     else
         if (( is_existing == 1 )) && valid_port "${TUN_PORT:-}"; then
             def_kh_tp="$TUN_PORT"
@@ -3983,6 +4713,88 @@ wizard_iran() {
         else
             WS_USE_TLS="off"
         fi
+    elif [[ "$MODE" == "spoof_fakeip" ]]; then
+        RAW_PORT="4433"
+        RAW_KEY=""
+        WS_HOST=""
+        WS_CONNECT_IP=""
+        WS_PORT="443"
+        WS_PATH=""
+        WS_USE_TLS="on"
+        printf '\n%s--- Two-Way Fake-IP Spoofing Settings ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '%sTip:%s Iran sends outer packets with src=FAKE_IR_IP -> dst=KH_IP.\n' "$C_DIM" "$C_RESET"
+        printf '%sTip:%s Foreign sends outer packets with src=FAKE_KH_IP -> dst=IR_IP.\n' "$C_DIM" "$C_RESET"
+        printf '%sTip:%s If Iran cannot spoof outgoing IPs, set Fake Iran IP = real Iran IP (%s).\n' "$C_DIM" "$C_RESET" "$IR_IP"
+        prompt_ipv4 "Fake Source IPv4 for IRAN (spoofed Iran -> Foreign)" "${FAKE_IR_IP:-8.8.8.8}" FAKE_IR_IP
+        prompt_ipv4 "Fake Source IPv4 for FOREIGN (spoofed Foreign -> Iran)" "${FAKE_KH_IP:-1.1.1.1}" FAKE_KH_IP
+        local c_ans
+        read -r -p "Carrier protocol (faketcp / gre / ipip) [${SPOOF_CARRIER:-faketcp}]: " c_ans
+        c_ans="${c_ans:-${SPOOF_CARRIER:-faketcp}}"
+        c_ans="${c_ans,,}"
+        if [[ "$c_ans" == "faketcp" ]]; then
+            SPOOF_CARRIER="faketcp"
+            local def_rp
+            def_rp="$(pick_free_raw_tcp_port 443 "$TUN_NAME")"
+            while true; do
+                read -r -p "FakeTCP External Port (e.g. 443, 80, 4433) [${def_rp}]: " input
+                input="${input:-$def_rp}"
+                if valid_port "$input"; then
+                    RAW_PORT="$input"
+                    break
+                fi
+                err "Invalid port."
+            done
+            local gen_key
+            gen_key="$(rand_hex 24)"
+            read -r -p "FakeTCP Encryption Key [${gen_key}]: " input
+            RAW_KEY="${input:-$gen_key}"
+            ensure_udp2raw || { pause_key; return; }
+        elif [[ "$c_ans" == "ipip" ]]; then
+            SPOOF_CARRIER="ipip"
+        else
+            SPOOF_CARRIER="gre"
+        fi
+    elif [[ "$MODE" == "pronet_spoof" ]]; then
+        WS_HOST=""
+        WS_CONNECT_IP=""
+        WS_PORT="443"
+        WS_PATH=""
+        WS_USE_TLS="on"
+        SPOOF_CARRIER="waterwall"
+        printf '\n%s--- ProNet TCP IP-Spoofing Settings (WaterWall RawSocket + NFQUEUE) ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '%sTip:%s Use dedicated fake/whitelisted IPs (must NOT equal real Iran or Foreign IPs).\n' "$C_DIM" "$C_RESET"
+        while true; do
+            prompt_ipv4 "Fake Source IPv4 sent by IRAN (Iran -> Foreign)" "${FAKE_IR_IP:-8.8.8.8}" FAKE_IR_IP
+            if [[ "$FAKE_IR_IP" != "$IR_IP" && "$FAKE_IR_IP" != "$KH_IP" ]]; then break; fi
+            err "Fake Iran IP must differ from real Iran & Foreign IPs so SSH/management is not captured."
+        done
+        while true; do
+            prompt_ipv4 "Fake Source IPv4 sent by FOREIGN (Foreign -> Iran)" "${FAKE_KH_IP:-1.1.1.1}" FAKE_KH_IP
+            if [[ "$FAKE_KH_IP" != "$IR_IP" && "$FAKE_KH_IP" != "$KH_IP" ]]; then break; fi
+            err "Fake Foreign IP must differ from real Iran & Foreign IPs so SSH/management is not captured."
+        done
+        local dir_ans
+        read -r -p "Connection direction (reverse / direct) [${SPOOF_DIR:-reverse}]: " dir_ans
+        dir_ans="${dir_ans:-${SPOOF_DIR:-reverse}}"
+        dir_ans="${dir_ans,,}"
+        if [[ "$dir_ans" == "direct" ]]; then
+            SPOOF_DIR="direct"
+        else
+            SPOOF_DIR="reverse"
+        fi
+        local def_rp
+        def_rp="$(pick_free_raw_tcp_port 28443 "$TUN_NAME")"
+        while true; do
+            read -r -p "Base Carrier TCP Port (e.g. 28443, 443, 8443) [${def_rp}]: " input
+            input="${input:-$def_rp}"
+            if valid_port "$input"; then
+                RAW_PORT="$input"
+                break
+            fi
+            err "Invalid port."
+        done
+        RAW_KEY="$(rand_hex 32)"
+        ensure_waterwall || { pause_key; return; }
     else
         RAW_PORT="4433"
         RAW_KEY=""
@@ -3991,6 +4803,10 @@ wizard_iran() {
         WS_PORT="443"
         WS_PATH=""
         WS_USE_TLS="on"
+        FAKE_IR_IP=""
+        FAKE_KH_IP=""
+        SPOOF_CARRIER="gre"
+        SPOOF_DIR="reverse"
     fi
 
     local def_mss
@@ -4086,6 +4902,8 @@ wizard_foreign() {
                 if [[ -n "${RELAY_IP:-}" ]]; then printf '  3-Hop Rly: %s\n' "$RELAY_IP"; fi
                 if [[ "$MODE" == "gue_udp2raw" ]]; then printf '  FakeTCP:   %s\n' "$RAW_PORT"; fi
                 if [[ "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]]; then printf '  WS+TLS:    %s:%s (Host=%s, Path=%s, TLS=%s)\n' "${WS_CONNECT_IP:-direct}" "${WS_PORT:-443}" "${WS_HOST:-none}" "${WS_PATH:-none}" "${WS_USE_TLS:-on}"; fi
+                if [[ "$MODE" == "spoof_fakeip" ]]; then printf '  Fake-IPs:  IranSrc=%s | ForeignSrc=%s | Carrier=%s\n' "${FAKE_IR_IP:-real}" "${FAKE_KH_IP:-real}" "${SPOOF_CARRIER:-gre}"; fi
+                if [[ "$MODE" == "pronet_spoof" ]]; then printf '  ProNet:    Dir=%s | FakeIR=%s | FakeKH=%s | CarrierTCP=%s\n' "${SPOOF_DIR:-reverse}" "${FAKE_IR_IP}" "${FAKE_KH_IP}" "${RAW_PORT}"; fi
                 suggested_name="$(sanitize_tun_name "${TOKEN_TUN_NAME:-}")"
                 break
             else
@@ -4188,7 +5006,7 @@ wizard_foreign() {
         fi
     fi
 
-    if [[ "$MODE" == "gue_udp2raw" ]]; then
+    if [[ "$MODE" == "gue_udp2raw" || ( "$MODE" == "spoof_fakeip" && "${SPOOF_CARRIER:-gre}" == "faketcp" ) ]]; then
         ensure_udp2raw || { pause_key; return; }
     elif [[ "$MODE" == "gue_wstunnel" ]]; then
         ensure_wstunnel || { pause_key; return; }
@@ -4199,6 +5017,8 @@ wizard_foreign() {
     elif [[ "$MODE" == "amneziawg_wstunnel" ]]; then
         ensure_amneziawg || { pause_key; return; }
         ensure_wstunnel || { pause_key; return; }
+    elif [[ "$MODE" == "pronet_spoof" ]]; then
+        ensure_waterwall || { pause_key; return; }
     fi
 
     cleanup_legacy_installations
@@ -6280,6 +7100,8 @@ canary_iran() {
         tun_dev="$GRE_IF"
     elif [[ "$MODE" == "ipip" ]]; then
         tun_dev="$IPIP_IF"
+    elif [[ "$MODE" == "spoof_fakeip" ]]; then
+        tun_dev="$SPF_IF"
     fi
 
     local cport="$DEFAULT_CANARY_PORT" inp
@@ -6380,7 +7202,7 @@ canary_foreign() {
     install_pkgs python3 tcpdump iptables ip
 
     # Pre-check critical Foreign invariants before running Canary
-    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
+    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" || "$MODE" == "spoof_fakeip" ]]; then
         if has_local_rule_at_pref 0; then
             err "CRITICAL TRAP: '0: from all lookup local' is still present on Foreign!"
             err "Run: sudo ip -4 rule del pref 0 lookup local"
@@ -6404,6 +7226,7 @@ canary_foreign() {
     if [[ "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" ]]; then decaps_if="$AWG_IF"; fi
     if [[ "$MODE" == "gre" ]]; then decaps_if="$GRE_IF"; fi
     if [[ "$MODE" == "ipip" ]]; then decaps_if="$IPIP_IF"; fi
+    if [[ "$MODE" == "spoof_fakeip" ]]; then decaps_if="$SPF_IF"; fi
     local dev="${IFACE:-$(detect_iface)}"
 
     _ODIN_CANARY_CLEANED=0
@@ -6796,9 +7619,28 @@ test_active_health() {
             fi
             ;;
 
-        gre|ipip)
+        pronet_spoof)
+            if systemctl is-active --quiet "$WW_SERVICE_NAME"; then
+                printf '%s[PASS]%s %s is active\n' "$C_GREEN" "$C_RESET" "$WW_SERVICE_NAME"
+            else
+                printf '%s[FAIL]%s %s is NOT active\n' "$C_RED" "$C_RESET" "$WW_SERVICE_NAME"
+            fi
+            if ip link show dev "$WW_IF" >/dev/null 2>&1; then
+                printf '%s[PASS]%s TUN interface %s is UP\n' "$C_GREEN" "$C_RESET" "$WW_IF"
+                ip -s link show dev "$WW_IF" | head -n 6
+            else
+                printf '%s[FAIL]%s TUN interface %s is DOWN\n' "$C_RED" "$C_RESET" "$WW_IF"
+            fi
+            printf '\nNFQUEUE Dispatch Rules (%s):\n' "$IPT_COMMENT"
+            iptables -nvL INPUT 2>/dev/null | grep "$IPT_COMMENT" || echo "No NFQUEUE rules found"
+            printf '\nRecent WaterWall logs:\n'
+            journalctl -u "$WW_SERVICE_NAME" -n 8 --no-pager 2>/dev/null || true
+            ;;
+
+        gre|ipip|spoof_fakeip)
             local tun_dev="$GRE_IF" peer_tun_ip
             [[ "$MODE" == "ipip" ]] && tun_dev="$IPIP_IF"
+            [[ "$MODE" == "spoof_fakeip" ]] && tun_dev="$SPF_IF"
             if [[ "$ROLE" == "iran" ]]; then peer_tun_ip="$TUN_KH_IP"; else peer_tun_ip="$TUN_IR_IP"; fi
             if ip link show dev "$tun_dev" >/dev/null 2>&1; then
                 printf '%s[PASS]%s Interface %s is UP\n' "$C_GREEN" "$C_RESET" "$tun_dev"
@@ -6823,7 +7665,7 @@ test_active_health() {
             printf '%s[FAIL]%s VIP %s/32 is MISSING on lo\n' "$C_RED" "$C_RESET" "$IR_IP"
         fi
 
-        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" || "$MODE" == "spoof_fakeip" ]]; then
             if has_local_rule_at_pref 0; then
                 printf '%s[FAIL]%s Rule 0 (lookup local) is STILL PRESENT! Run: sudo ip -4 rule del pref 0 lookup local\n' "$C_RED" "$C_RESET"
             else
@@ -6863,7 +7705,7 @@ test_active_health() {
     else
         printf '\nIran Forwarding Counters:\n'
         iptables -t raw -nvxL PREROUTING 2>/dev/null | grep "$IPT_COMMENT" || true
-        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" || "$MODE" == "spoof_fakeip" ]]; then
             iptables -nvxL FORWARD 2>/dev/null | grep "$IPT_COMMENT" || true
         fi
     fi
@@ -6923,6 +7765,7 @@ test_tcpdump_helper() {
             if [[ "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" ]]; then cap_if="$AWG_IF"; fi
             if [[ "$MODE" == "gre" ]]; then cap_if="$GRE_IF"; fi
             if [[ "$MODE" == "ipip" ]]; then cap_if="$IPIP_IF"; fi
+            if [[ "$MODE" == "spoof_fakeip" ]]; then cap_if="$SPF_IF"; fi
             log "Capturing on ${cap_if} port ${first_port} (Ctrl+C to stop)..."
             tcpdump -ni "$cap_if" "port ${first_port}" || true
             ;;
@@ -7003,6 +7846,8 @@ show_single_tunnel_status() {
     if [[ -n "${RELAY_IP:-}" ]]; then printf '3-Hop Rly: %s\n' "$RELAY_IP"; fi
     if [[ "$MODE" == "gue_udp2raw" ]]; then printf 'FakeTCP:   %s (%s)\n' "$RAW_PORT" "$UDP2RAW_SERVICE_NAME"; fi
     if [[ "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]]; then printf 'WS+TLS:    %s:%s (Host=%s, Path=%s, Svc=%s)\n' "${WS_CONNECT_IP:-direct}" "${WS_PORT:-443}" "${WS_HOST:-none}" "${WS_PATH:-none}" "$WSTUNNEL_SERVICE_NAME"; fi
+    if [[ "$MODE" == "spoof_fakeip" ]]; then printf 'Fake-IPs:  IranSrc=%s | ForeignSrc=%s | Carrier=%s (%s)\n' "${FAKE_IR_IP:-real}" "${FAKE_KH_IP:-real}" "${SPOOF_CARRIER:-gre}" "$SPF_IF"; fi
+    if [[ "$MODE" == "pronet_spoof" ]]; then printf 'ProNet:    Dir=%s | FakeIR=%s | FakeKH=%s | CarrierTCP=%s | IF=%s (%s)\n' "${SPOOF_DIR:-reverse}" "${FAKE_IR_IP}" "${FAKE_KH_IP}" "${RAW_PORT}" "$WW_IF" "$WW_SERVICE_NAME"; fi
 
     printf '\n--- Managed iptables Rules (%s) ---\n' "$IPT_COMMENT"
     local t
@@ -7025,6 +7870,13 @@ show_single_tunnel_status() {
     elif [[ "$MODE" == "ipip" ]]; then
         printf '\n--- IPIP Status (%s) ---\n' "$IPIP_IF"
         ip -s -d link show dev "$IPIP_IF" 2>/dev/null || echo "${IPIP_IF} not active"
+    elif [[ "$MODE" == "spoof_fakeip" ]]; then
+        printf '\n--- Two-Way Fake-IP Spoof Status (%s) ---\n' "$SPF_IF"
+        ip -s -d link show dev "$SPF_IF" 2>/dev/null || echo "${SPF_IF} not active"
+    elif [[ "$MODE" == "pronet_spoof" ]]; then
+        printf '\n--- ProNet/WaterWall TCP Spoof Status (%s) ---\n' "$WW_IF"
+        ip -s link show dev "$WW_IF" 2>/dev/null || echo "${WW_IF} not active"
+        systemctl status "$WW_SERVICE_NAME" --no-pager -n 5 2>/dev/null || true
     fi
 
     if [[ "$ROLE" == "foreign" ]]; then
@@ -7080,11 +7932,11 @@ uninstall_all() {
     fi
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         systemctl disable --now odin-tunnel.service odin-udp2raw.service odin-offload-off.service odin-fix-rule0.service >/dev/null 2>&1 || true
-        for _ws_svc in /etc/systemd/system/odin-wstunnel-*.service; do
+        for _ws_svc in /etc/systemd/system/odin-wstunnel-*.service /etc/systemd/system/odin-waterwall-*.service; do
             [[ -f "$_ws_svc" ]] && systemctl disable --now "$(basename "$_ws_svc")" >/dev/null 2>&1 || true
         done
         rm -f "$SERVICE_FILE" "$LEGACY_UDP2RAW_SERVICE" /etc/systemd/system/odin-udp2raw-*.service \
-            /etc/systemd/system/odin-wstunnel-*.service /etc/systemd/system/odin-offload-off.service /etc/systemd/system/odin-fix-rule0.service
+            /etc/systemd/system/odin-wstunnel-*.service /etc/systemd/system/odin-waterwall-*.service /etc/systemd/system/odin-offload-off.service /etc/systemd/system/odin-fix-rule0.service
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     rm -rf "$CONF_DIR" /etc/wireguard/wg-odin*.conf "${AWG_DIR}"/awg-odin*.conf
