@@ -33,7 +33,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.7.0"
+APP_VERSION="4.7.3"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -62,7 +62,7 @@ WSTUNNEL_VERSION="10.1.9"
 WW_SERVICE_NAME="odin-waterwall.service"
 WW_SERVICE="/etc/systemd/system/odin-waterwall.service"
 WW_BIN="/usr/local/bin/waterwall"
-WW_VERSION="1.46.96"
+WW_VERSION="1.6.4"
 DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/odinssl/tools/main/odintunnel.sh"
 ODIN_SCRIPT_URL="${ODIN_SCRIPT_URL:-$DEFAULT_SCRIPT_URL}"
 
@@ -1522,7 +1522,7 @@ ensure_waterwall() {
     local arch ww_arch pn_arch
     arch="$(uname -m)"
     case "$arch" in
-        x86_64|amd64)   ww_arch="64"; pn_arch="x64" ;;
+        x86_64|amd64)   ww_arch="x64"; pn_arch="x64" ;;
         aarch64|arm64)  ww_arch="arm64"; pn_arch="arm64" ;;
         *)              die "Unsupported CPU architecture for WaterWall: ${arch}" ;;
     esac
@@ -1563,9 +1563,9 @@ PYEOF
     local tmpdir dl_ok=0 url
     tmpdir="$(mktemp -d)"
     local -a urls=(
-        "https://github.com/radkesvat/WaterWall/releases/download/v${WW_VERSION}/Waterwall-linux-${ww_arch}.zip"
-        "https://github.com/radkesvat/WaterWall/releases/download/v${WW_VERSION}/Waterwall-linux-${ww_arch}-gcc.zip"
-        "https://github.com/radkesvat/WaterWall/releases/latest/download/Waterwall-linux-${ww_arch}.zip"
+        "https://github.com/radkesvat/WaterWall/releases/latest/download/Waterwall-linux-gcc-${ww_arch}.zip"
+        "https://github.com/radkesvat/WaterWall/releases/download/v${WW_VERSION}/Waterwall-linux-gcc-${ww_arch}.zip"
+        "https://github.com/radkesvat/WaterWall/releases/latest/download/Waterwall-linux-gcc-${ww_arch}-old-cpu.zip"
     )
     for url in "${urls[@]}"; do
         log "Downloading WaterWall (${ww_arch}) from ${url}..."
@@ -3145,7 +3145,6 @@ link_nodes = [
     node("raw", "RawSocket", {
         "capture-filter-mode": "source-ip",
         "capture-ips": [f"192.0.2.{slot}/32"],
-        "bypass-conntrack": False,
         "skip-sysctl": True,
         "dont-capture-protocols": [x for x in range(256) if x != 6],
     }),
@@ -7824,7 +7823,7 @@ list_tunnels_table() {
         return 0
     fi
     printf '\n%-14s %-4s %-7s %-11s %-33s %-15s %-10s\n' "NAME" "SLOT" "ROLE" "MODE" "ROUTE" "PORTS" "STATE"
-    printf '----------------------------------------------------------------------------------------------------\n'
+    printf -- '----------------------------------------------------------------------------------------------------\n'
     local n st
     while IFS= read -r n; do
         [[ -n "$n" ]] || continue
