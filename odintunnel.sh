@@ -33,7 +33,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.7.3"
+APP_VERSION="4.7.4"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -3247,11 +3247,12 @@ testnet_ip = f"192.0.2.{slot}/32"
 def run(*cmd, check=False):
     return subprocess.run(cmd, text=True, capture_output=True, check=check)
 
-def input_rules():
-    return [shlex.split(x) for x in run("iptables-save", "-t", "filter").stdout.splitlines() if x.startswith("-A INPUT ")]
+def table_rules(table, chain):
+    prefix = f"-A {chain} "
+    return [shlex.split(x) for x in run("iptables-save", "-t", table).stdout.splitlines() if x.startswith(prefix)]
 
 def cleanup_all():
-    for table in ("filter", "nat"):
+    for table in ("raw", "filter", "nat"):
         out = run("iptables-save", "-t", table).stdout.splitlines()
         for line in out:
             if not line.startswith("-A "):
@@ -3259,19 +3260,22 @@ def cleanup_all():
             parts = shlex.split(line)
             if "--comment" in parts and parts[parts.index("--comment") + 1] == comment:
                 run("iptables", "-w", "5", "-t", table, "-D", *parts[1:])
-            elif table == "filter" and "-s" in parts and parts[parts.index("-s") + 1] == testnet_ip:
-                run("iptables", "-w", "5", "-t", "filter", "-D", *parts[1:])
+            elif table in ("raw", "filter") and "-s" in parts and parts[parts.index("-s") + 1] == testnet_ip:
+                run("iptables", "-w", "5", "-t", table, "-D", *parts[1:])
 
-def build_dispatch_specs(queue_num):
+def build_dispatch_specs(dispatch_mode, target_val):
     flag = "--dport" if server_side else "--sport"
     specs = []
     for cp in carrier_ports:
-        specs.append([
+        base = [
             "-s", f"{peer_spoof}/32", "-d", f"{own_real}/32",
             "-p", "tcp", flag, str(cp),
             "-m", "comment", "--comment", comment,
-            "-j", "NFQUEUE", "--queue-num", str(queue_num), "--queue-bypass"
-        ])
+        ]
+        if dispatch_mode == "raw_chain":
+            specs.append(base + ["-j", target_val])
+        else:
+            specs.append(base + ["-j", "NFQUEUE", "--queue-num", str(target_val), "--queue-bypass"])
     return specs
 
 def build_nat_specs():
@@ -3286,10 +3290,12 @@ def build_nat_specs():
         ])
     return specs
 
-def ensure_dispatch(queue_num):
-    for spec in build_dispatch_specs(queue_num):
-        if run("iptables", "-w", "5", "-C", "INPUT", *spec).returncode != 0:
-            run("iptables", "-w", "5", "-I", "INPUT", "1", *spec)
+def ensure_dispatch(dispatch_mode, target_val):
+    table = "raw" if dispatch_mode == "raw_chain" else "filter"
+    chain = "PREROUTING" if dispatch_mode == "raw_chain" else "INPUT"
+    for spec in build_dispatch_specs(dispatch_mode, target_val):
+        if run("iptables", "-w", "5", "-t", table, "-C", chain, *spec).returncode != 0:
+            run("iptables", "-w", "5", "-t", table, "-I", chain, "1", *spec)
 
 stop = False
 def on_sig(*_):
@@ -3303,9 +3309,11 @@ cleanup_all()
 for nspec in build_nat_specs():
     run("iptables", "-w", "5", "-t", "nat", "-I", "POSTROUTING", "1", *nspec)
 
-old_rules = input_rules()
+old_raw = table_rules("raw", "PREROUTING")
+old_flt = table_rules("filter", "INPUT")
 proc = subprocess.Popen([ww_bin], cwd=str(ww_dir))
-queue_num = None
+dispatch_mode = None
+target_val = None
 
 try:
     deadline = time.monotonic() + 25.0
@@ -3319,23 +3327,30 @@ try:
                     v6.write_text("1")
                 except OSError:
                     pass
-            cur = input_rules()
-            for r in cur:
-                if r not in old_rules and "--queue-num" in r and "-s" in r and r[r.index("-s") + 1] == testnet_ip:
-                    queue_num = r[r.index("--queue-num") + 1]
-                    break
-            if queue_num is None:
-                for r in cur:
-                    if "--queue-num" in r and "-s" in r and r[r.index("-s") + 1] == testnet_ip:
-                        queue_num = r[r.index("--queue-num") + 1]
+            # WaterWall v1.6.4+: raw PREROUTING -s 192.0.2.<slot>/32 ... -j WWCAP_<hash>
+            cur_raw = table_rules("raw", "PREROUTING")
+            for r in cur_raw:
+                if "-s" in r and r[r.index("-s") + 1] == testnet_ip and "-j" in r:
+                    jt = r[r.index("-j") + 1]
+                    if jt.startswith("WWCAP_"):
+                        dispatch_mode = "raw_chain"
+                        target_val = jt
                         break
-            if queue_num is not None:
-                ensure_dispatch(queue_num)
-                print(f"[INFO] ProNet/WaterWall {ww_if} active (NFQUEUE={queue_num}, dir={'reverse' if reverse else 'direct'})", flush=True)
+            # WaterWall v1.46.96 (legacy pronet): filter INPUT -s 192.0.2.<slot>/32 ... --queue-num N
+            if dispatch_mode is None:
+                cur_flt = table_rules("filter", "INPUT")
+                for r in cur_flt:
+                    if "--queue-num" in r and "-s" in r and r[r.index("-s") + 1] == testnet_ip:
+                        dispatch_mode = "filter_nfq"
+                        target_val = r[r.index("--queue-num") + 1]
+                        break
+            if dispatch_mode is not None:
+                ensure_dispatch(dispatch_mode, target_val)
+                print(f"[INFO] ProNet/WaterWall {ww_if} active ({dispatch_mode}={target_val}, dir={'reverse' if reverse else 'direct'})", flush=True)
                 break
         time.sleep(0.15)
 
-    if queue_num is None and not stop:
+    if dispatch_mode is None and not stop:
         print("[ERROR] Timed out waiting for WaterWall TUN/NFQUEUE initialization.", file=sys.stderr, flush=True)
         sys.exit(1)
 
@@ -3343,7 +3358,7 @@ try:
     while not stop and proc.poll() is None:
         time.sleep(0.25)
         if time.monotonic() >= next_check:
-            ensure_dispatch(queue_num)
+            ensure_dispatch(dispatch_mode, target_val)
             next_check = time.monotonic() + 10.0
 finally:
     if proc and proc.poll() is None:
@@ -7630,8 +7645,8 @@ test_active_health() {
             else
                 printf '%s[FAIL]%s TUN interface %s is DOWN\n' "$C_RED" "$C_RESET" "$WW_IF"
             fi
-            printf '\nNFQUEUE Dispatch Rules (%s):\n' "$IPT_COMMENT"
-            iptables -nvL INPUT 2>/dev/null | grep "$IPT_COMMENT" || echo "No NFQUEUE rules found"
+            printf '\nNFQUEUE / Raw Dispatch Rules (%s):\n' "$IPT_COMMENT"
+            { iptables -t raw -nvL PREROUTING 2>/dev/null | grep "$IPT_COMMENT"; iptables -nvL INPUT 2>/dev/null | grep "$IPT_COMMENT"; } || echo "No dispatch rules found"
             printf '\nRecent WaterWall logs:\n'
             journalctl -u "$WW_SERVICE_NAME" -n 8 --no-pager 2>/dev/null || true
             ;;
