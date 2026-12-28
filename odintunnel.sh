@@ -11,6 +11,8 @@ set -euo pipefail
 #   4. AmneziaWG DSR      (Obfuscated anti-DPI WireGuard with policy-routed DSR)
 #   5. GUE over WS+TLS    (IPVS-TUN GUE wrapped in wstunnel -- Cloudflare/Arvan CDN)
 #   6. AmneziaWG WS+TLS   (AmneziaWG DSR wrapped in wstunnel -- Encrypted CDN/Clean IP)
+#   7. Raw GRE DSR        (Kernel L3 GRE Proto 47 -- Zero UDP loss, highest speed)
+#   8. Raw IPIP DSR       (Kernel L3 IPIP Proto 4 -- Minimal overhead, zero UDP loss)
 #
 # Features:
 #   - Full Multi-Tunnel DSR Engine: N-Iran -> 1-Foreign, 1-Iran -> N-Foreign,
@@ -29,7 +31,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.3.0"
+APP_VERSION="4.4.0"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -68,6 +70,8 @@ WG_CONF="/etc/wireguard/${WG_IF}.conf"
 AWG_IF="awg-odin"
 AWG_DIR="/etc/amnezia/amneziawg"
 AWG_CONF="${AWG_DIR}/${AWG_IF}.conf"
+GRE_IF="gre-odin"
+IPIP_IF="ipip-odin"
 
 TUN_IR_IP="10.66.66.1"
 TUN_KH_IP="10.66.66.2"
@@ -323,6 +327,8 @@ set_tunnel_derived_vars() {
     if (( TUN_SLOT == 1 )); then
         WG_IF="wg-odin"
         AWG_IF="awg-odin"
+        GRE_IF="gre-odin"
+        IPIP_IF="ipip-odin"
         TABLE_KH_OUT="200"
         TABLE_IR_FWD="201"
         PREF_KH_SPORT="90"
@@ -331,6 +337,8 @@ set_tunnel_derived_vars() {
     else
         WG_IF="wg-odin${TUN_SLOT}"
         AWG_IF="awg-odin${TUN_SLOT}"
+        GRE_IF="gre-odin${TUN_SLOT}"
+        IPIP_IF="ipip-odin${TUN_SLOT}"
         TABLE_KH_OUT="$((300 + TUN_SLOT))"
         TABLE_IR_FWD="$((400 + TUN_SLOT))"
         PREF_KH_SPORT="$((100 + TUN_SLOT * 2))"
@@ -522,7 +530,7 @@ any_other_tunnel_needs_policy_routing() {
         mode_f="$(sed -n 's/^MODE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         if [[ "${en_f:-1}" != "1" ]]; then continue; fi
-        if [[ "$mode_f" == "wireguard" || "$mode_f" == "amneziawg" || "$mode_f" == "amneziawg_wstunnel" ]]; then
+        if [[ "$mode_f" == "wireguard" || "$mode_f" == "amneziawg" || "$mode_f" == "amneziawg_wstunnel" || "$mode_f" == "gre" || "$mode_f" == "ipip" ]]; then
             return 0
         fi
         if [[ "$role_f" == "foreign" && ( "$mode_f" == "gue_udp2raw" || "$mode_f" == "gue_wstunnel" ) ]]; then
@@ -618,6 +626,12 @@ tunnel_runtime_state() {
             else
                 if command -v ipvsadm >/dev/null 2>&1 && ipvsadm -Ln 2>/dev/null | grep -q "${ir_t}:"; then echo "UP"; else echo "DOWN"; fi
             fi
+            ;;
+        gre)
+            if ip link show dev "$GRE_IF" >/dev/null 2>&1; then echo "UP (GRE)"; else echo "DOWN"; fi
+            ;;
+        ipip)
+            if ip link show dev "$IPIP_IF" >/dev/null 2>&1; then echo "UP (IPIP)"; else echo "DOWN"; fi
             ;;
         *) echo "DOWN" ;;
     esac
@@ -802,6 +816,8 @@ mode_label() {
         amneziawg)    echo "AmneziaWG DSR (Obfuscated Anti-DPI L3)" ;;
         gue_wstunnel)       echo "GUE over WS+TLS (wstunnel / Cloudflare & Arvan CDN)" ;;
         amneziawg_wstunnel) echo "AmneziaWG over WS+TLS (Encrypted Anti-DPI + wstunnel CDN)" ;;
+        gre)                echo "Raw GRE DSR (Kernel L3 Proto 47 -- Zero UDP Loss)" ;;
+        ipip)               echo "Raw IPIP DSR (Kernel L3 Proto 4 -- Minimal Overhead)" ;;
         *)            echo "Not configured" ;;
     esac
 }
@@ -814,6 +830,8 @@ default_mss_for_mode() {
         amneziawg)    echo "1200" ;;
         gue_wstunnel)       echo "1200" ;;
         amneziawg_wstunnel) echo "1200" ;;
+        gre)                echo "1340" ;;
+        ipip)               echo "1340" ;;
         *)            echo "1200" ;;
     esac
 }
@@ -2280,7 +2298,7 @@ decode_setup_token() {
         esac
     done <<< "$decoded"
 
-    [[ "$MODE" == "gue" || "$MODE" == "gue_udp2raw" || "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]] || return 1
+    [[ "$MODE" == "gue" || "$MODE" == "gue_udp2raw" || "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]] || return 1
     valid_ipv4 "$IR_IP" || return 1
     valid_ipv4 "$KH_IP" || return 1
     valid_ports_list "$PORTS" || return 1
@@ -2620,6 +2638,14 @@ stop_wg_interfaces() {
         else
             ip link del dev "$AWG_IF" 2>/dev/null || true
         fi
+    fi
+    if [[ -n "$GRE_IF" ]] && ip link show dev "$GRE_IF" >/dev/null 2>&1; then
+        ip link set dev "$GRE_IF" down 2>/dev/null || true
+        ip link del dev "$GRE_IF" 2>/dev/null || true
+    fi
+    if [[ -n "$IPIP_IF" ]] && ip link show dev "$IPIP_IF" >/dev/null 2>&1; then
+        ip link set dev "$IPIP_IF" down 2>/dev/null || true
+        ip link del dev "$IPIP_IF" 2>/dev/null || true
     fi
 }
 
@@ -3000,6 +3026,41 @@ apply_iran() {
 
             setup_iran_policy_route "$tun_dev"
             ;;
+
+        gre|ipip)
+            local tun_dev ip_proto kmod mtu
+            if [[ "$MODE" == "gre" ]]; then
+                tun_dev="$GRE_IF"; ip_proto="47"; kmod="ip_gre"; mtu="1450"
+            else
+                tun_dev="$IPIP_IF"; ip_proto="4"; kmod="ipip"; mtu="1460"
+            fi
+            modprobe "$kmod" || die "Failed to load kernel module: ${kmod}"
+            ip link del dev "$tun_dev" 2>/dev/null || true
+            ip link add "$tun_dev" type "$MODE" local "$IR_IP" remote "$target_hop" ttl 255                 || die "Failed to create ${MODE^^} interface ${tun_dev}."
+            ip addr add "${TUN_IR_IP}/${TUN_CIDR}" dev "$tun_dev"
+            ip link set dev "$tun_dev" mtu "$mtu" up
+
+            backup_sysctl_keys                 net.ipv4.ip_forward                 net.ipv4.conf.all.rp_filter                 net.ipv4.conf.default.rp_filter                 "net.ipv4.conf.${IFACE}.rp_filter"                 "net.ipv4.conf.${tun_dev}.rp_filter"
+
+            sysctl -w net.ipv4.ip_forward=1 >/dev/null
+            sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+            sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
+            sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=0" >/dev/null
+            sysctl -w "net.ipv4.conf.${tun_dev}.rp_filter=0" >/dev/null
+
+            iptables -I INPUT 1 -p "$ip_proto" -s "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            iptables -I OUTPUT 1 -p "$ip_proto" -d "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+            for port in "${plist[@]}"; do
+                for p in "${protos[@]}"; do
+                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                done
+            done
+
+            setup_iran_policy_route "$tun_dev"
+            ;;
         *)
             die "Unknown tunnel mode: ${MODE}"
             ;;
@@ -3166,6 +3227,32 @@ apply_foreign() {
             sysctl -w "net.ipv4.conf.${decaps_if}.rp_filter=0" >/dev/null
             sysctl -w "net.ipv4.conf.${decaps_if}.accept_local=1" >/dev/null
             ;;
+
+        gre|ipip)
+            local ip_proto kmod mtu
+            if [[ "$MODE" == "gre" ]]; then
+                decaps_if="$GRE_IF"; ip_proto="47"; kmod="ip_gre"; mtu="1450"
+            else
+                decaps_if="$IPIP_IF"; ip_proto="4"; kmod="ipip"; mtu="1460"
+            fi
+            modprobe "$kmod" || die "Failed to load kernel module: ${kmod}"
+
+            if [[ -z "${RELAY_IP:-}" ]]; then
+                setup_foreign_bypass_route "" ""
+                iptables -t mangle -I OUTPUT 1 -d "$IR_IP" -p "$ip_proto"                     -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_KH_OUT"
+            fi
+            iptables -I INPUT 1 -p "$ip_proto" -s "$peer_src"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            iptables -I OUTPUT 1 -p "$ip_proto" -d "$peer_src"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
+
+            ip link del dev "$decaps_if" 2>/dev/null || true
+            ip link add "$decaps_if" type "$MODE" local "$KH_IP" remote "$peer_src" ttl 255                 || die "Failed to create ${MODE^^} interface ${decaps_if}."
+            ip addr add "${TUN_KH_IP}/${TUN_CIDR}" dev "$decaps_if"
+            ip link set dev "$decaps_if" mtu "$mtu" up
+
+            backup_sysctl_keys "net.ipv4.conf.${decaps_if}.rp_filter" "net.ipv4.conf.${decaps_if}.accept_local"
+            sysctl -w "net.ipv4.conf.${decaps_if}.rp_filter=0" >/dev/null
+            sysctl -w "net.ipv4.conf.${decaps_if}.accept_local=1" >/dev/null
+            ;;
         *)
             die "Unknown tunnel mode: ${MODE}"
             ;;
@@ -3216,23 +3303,29 @@ apply_relay() {
     sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null
     sysctl -w "net.ipv4.conf.${IFACE}.rp_filter=0" >/dev/null
 
-    local fwd_proto="udp" fwd_port="$KH_TUN_PORT"
-    if [[ "$MODE" == "gue_udp2raw" ]]; then
-        fwd_proto="tcp"
-        fwd_port="$RAW_PORT"
-    elif [[ "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]]; then
-        fwd_proto="tcp"
-        fwd_port="${WS_PORT:-443}"
-    fi
+    if [[ "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
+        local ip_proto="47"
+        [[ "$MODE" == "ipip" ]] && ip_proto="4"
+        iptables -t nat -I PREROUTING 1 -i "$IFACE" -s "$IR_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "$KH_IP"
+        iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$KH_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j MASQUERADE
+        iptables -I FORWARD 1 -s "$IR_IP" -d "$KH_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+        iptables -I FORWARD 1 -s "$KH_IP" -d "$IR_IP" -p "$ip_proto"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+        fwd_proto="proto-${ip_proto}"; fwd_port="raw"
+    else
+        local fwd_proto="udp" fwd_port="$KH_TUN_PORT"
+        if [[ "$MODE" == "gue_udp2raw" ]]; then
+            fwd_proto="tcp"
+            fwd_port="$RAW_PORT"
+        elif [[ "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]]; then
+            fwd_proto="tcp"
+            fwd_port="${WS_PORT:-443}"
+        fi
 
-    iptables -t nat -I PREROUTING 1 -i "$IFACE" -s "$IR_IP" -p "$fwd_proto" --dport "$fwd_port" \
-        -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "${KH_IP}:${fwd_port}"
-    iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$KH_IP" -p "$fwd_proto" --dport "$fwd_port" \
-        -m comment --comment "$IPT_COMMENT" -j MASQUERADE
-    iptables -I FORWARD 1 -s "$IR_IP" -d "$KH_IP" -p "$fwd_proto" --dport "$fwd_port" \
-        -m comment --comment "$IPT_COMMENT" -j ACCEPT
-    iptables -I FORWARD 1 -s "$KH_IP" -d "$IR_IP" -p "$fwd_proto" --sport "$fwd_port" \
-        -m comment --comment "$IPT_COMMENT" -j ACCEPT
+        iptables -t nat -I PREROUTING 1 -i "$IFACE" -s "$IR_IP" -p "$fwd_proto" --dport "$fwd_port"             -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "${KH_IP}:${fwd_port}"
+        iptables -t nat -I POSTROUTING 1 -o "$IFACE" -d "$KH_IP" -p "$fwd_proto" --dport "$fwd_port"             -m comment --comment "$IPT_COMMENT" -j MASQUERADE
+        iptables -I FORWARD 1 -s "$IR_IP" -d "$KH_IP" -p "$fwd_proto" --dport "$fwd_port"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+        iptables -I FORWARD 1 -s "$KH_IP" -d "$IR_IP" -p "$fwd_proto" --sport "$fwd_port"             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+    fi
 
     apply_high_traffic_tuning "relay"
     log "Odin Tunnel [${TUN_NAME}] (3-Hop RELAY) applied: ${IR_IP} -> RELAY(${RELAY_IP:-this}) -> EXIT(${KH_IP}) | ${fwd_proto^^}/${fwd_port} | Mode: ${MODE}"
@@ -3373,6 +3466,8 @@ ensure_live_foreign_tcpmss() {
                 amneziawg|amneziawg_wstunnel)  decaps_if="$AWG_IF" ;;
                 wireguard)                     decaps_if="$WG_IF" ;;
                 gue|gue_udp2raw|gue_wstunnel)  decaps_if="tunl0" ;;
+                gre)                           decaps_if="$GRE_IF" ;;
+                ipip)                          decaps_if="$IPIP_IF" ;;
                 *)                             continue ;;
             esac
             [[ -n "$decaps_if" ]] && ip link show dev "$decaps_if" >/dev/null 2>&1 || continue
@@ -3474,7 +3569,7 @@ EOF
         enable_nic_rps "$dev"
     fi
     local tdev
-    for tdev in $(ip -o link show 2>/dev/null | awk -F': ' '/awg-odin|wg-odin|tunl0/{print $2}'); do
+    for tdev in $(ip -o link show 2>/dev/null | awk -F': ' '/awg-odin|wg-odin|gre-odin|ipip-odin|tunl0/{print $2}'); do
         if [[ -n "$tdev" ]] && ip link show dev "$tdev" >/dev/null 2>&1; then
             ip link set dev "$tdev" txqueuelen 5000 2>/dev/null || true
         fi
@@ -3645,9 +3740,11 @@ prompt_mode() {
     printf '  4) AmneziaWG DSR       (Obfuscated WireGuard -- encrypted + anti-DPI)\n'
     printf '  5) GUE over WS+TLS     (wstunnel over Cloudflare/Arvan CDN + Clean IP)\n'
     printf '  6) AmneziaWG WS+TLS    (Encrypted Anti-DPI + wstunnel CDN + Clean IP)\n'
+    printf '  7) Raw GRE DSR         (Kernel L3 Proto 47 -- Zero UDP loss, highest speed)\n'
+    printf '  8) Raw IPIP DSR        (Kernel L3 Proto 4 -- Minimal overhead, zero UDP loss)\n'
     local choice
     while true; do
-        read -r -p "Choose mode [1-6]: " choice
+        read -r -p "Choose mode [1-8]: " choice
         case "$choice" in
             1) MODE="gue"; return 0 ;;
             2) MODE="gue_udp2raw"; return 0 ;;
@@ -3655,7 +3752,9 @@ prompt_mode() {
             4) MODE="amneziawg"; return 0 ;;
             5) MODE="gue_wstunnel"; return 0 ;;
             6) MODE="amneziawg_wstunnel"; return 0 ;;
-            *) err "Invalid choice. Enter 1, 2, 3, 4, 5, or 6." ;;
+            7) MODE="gre"; return 0 ;;
+            8) MODE="ipip"; return 0 ;;
+            *) err "Invalid choice. Enter 1 through 8." ;;
         esac
     done
 }
@@ -3812,6 +3911,11 @@ wizard_iran() {
             fi
             err "Invalid port."
         done
+    elif [[ "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
+        TUN_PORT="5555"
+        IR_TUN_PORT="5555"
+        KH_TUN_PORT="5555"
+        log "${MODE^^} is a raw IP protocol (no UDP/TCP tunnel port needed)."
     else
         if (( is_existing == 1 )) && valid_port "${TUN_PORT:-}"; then
             def_kh_tp="$TUN_PORT"
@@ -6172,6 +6276,10 @@ canary_iran() {
         if ! awg show "$AWG_IF" 2>/dev/null | grep -q "latest handshake"; then
             warn "No AmneziaWG handshake detected yet! Fix tunnel handshake first before running Canary."
         fi
+    elif [[ "$MODE" == "gre" ]]; then
+        tun_dev="$GRE_IF"
+    elif [[ "$MODE" == "ipip" ]]; then
+        tun_dev="$IPIP_IF"
     fi
 
     local cport="$DEFAULT_CANARY_PORT" inp
@@ -6272,7 +6380,7 @@ canary_foreign() {
     install_pkgs python3 tcpdump iptables ip
 
     # Pre-check critical Foreign invariants before running Canary
-    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]]; then
+    if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
         if has_local_rule_at_pref 0; then
             err "CRITICAL TRAP: '0: from all lookup local' is still present on Foreign!"
             err "Run: sudo ip -4 rule del pref 0 lookup local"
@@ -6294,6 +6402,8 @@ canary_foreign() {
     local decaps_if="tunl0"
     if [[ "$MODE" == "wireguard" ]]; then decaps_if="$WG_IF"; fi
     if [[ "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" ]]; then decaps_if="$AWG_IF"; fi
+    if [[ "$MODE" == "gre" ]]; then decaps_if="$GRE_IF"; fi
+    if [[ "$MODE" == "ipip" ]]; then decaps_if="$IPIP_IF"; fi
     local dev="${IFACE:-$(detect_iface)}"
 
     _ODIN_CANARY_CLEANED=0
@@ -6685,6 +6795,24 @@ test_active_health() {
                 ip fou show 2>/dev/null || true
             fi
             ;;
+
+        gre|ipip)
+            local tun_dev="$GRE_IF" peer_tun_ip
+            [[ "$MODE" == "ipip" ]] && tun_dev="$IPIP_IF"
+            if [[ "$ROLE" == "iran" ]]; then peer_tun_ip="$TUN_KH_IP"; else peer_tun_ip="$TUN_IR_IP"; fi
+            if ip link show dev "$tun_dev" >/dev/null 2>&1; then
+                printf '%s[PASS]%s Interface %s is UP\n' "$C_GREEN" "$C_RESET" "$tun_dev"
+                ip -d link show dev "$tun_dev" | head -n 3
+            else
+                printf '%s[FAIL]%s Interface %s is DOWN\n' "$C_RED" "$C_RESET" "$tun_dev"
+            fi
+            printf '\nPinging tunnel peer %s ...\n' "$peer_tun_ip"
+            if ping -c 3 -W 2 "$peer_tun_ip" >/dev/null 2>&1; then
+                printf '%s[PASS]%s %s tunnel connectivity OK (ping %s succeeded!)\n' "$C_GREEN" "$C_RESET" "${MODE^^}" "$peer_tun_ip"
+            else
+                printf '%s[FAIL]%s Cannot ping %s through %s tunnel (check Proto %s / firewall).\n' "$C_RED" "$C_RESET" "$peer_tun_ip" "${MODE^^}" "$([[ "$MODE" == "gre" ]] && echo 47 || echo 4)"
+            fi
+            ;;
     esac
 
     if [[ "$ROLE" == "foreign" ]]; then
@@ -6695,7 +6823,7 @@ test_active_health() {
             printf '%s[FAIL]%s VIP %s/32 is MISSING on lo\n' "$C_RED" "$C_RESET" "$IR_IP"
         fi
 
-        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" ]]; then
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "gue_udp2raw" || "$MODE" == "gue_wstunnel" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
             if has_local_rule_at_pref 0; then
                 printf '%s[FAIL]%s Rule 0 (lookup local) is STILL PRESENT! Run: sudo ip -4 rule del pref 0 lookup local\n' "$C_RED" "$C_RESET"
             else
@@ -6735,7 +6863,7 @@ test_active_health() {
     else
         printf '\nIran Forwarding Counters:\n'
         iptables -t raw -nvxL PREROUTING 2>/dev/null | grep "$IPT_COMMENT" || true
-        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" ]]; then
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" ]]; then
             iptables -nvxL FORWARD 2>/dev/null | grep "$IPT_COMMENT" || true
         fi
     fi
@@ -6793,6 +6921,8 @@ test_tcpdump_helper() {
             local cap_if="tunl0"
             if [[ "$MODE" == "wireguard" ]]; then cap_if="$WG_IF"; fi
             if [[ "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" ]]; then cap_if="$AWG_IF"; fi
+            if [[ "$MODE" == "gre" ]]; then cap_if="$GRE_IF"; fi
+            if [[ "$MODE" == "ipip" ]]; then cap_if="$IPIP_IF"; fi
             log "Capturing on ${cap_if} port ${first_port} (Ctrl+C to stop)..."
             tcpdump -ni "$cap_if" "port ${first_port}" || true
             ;;
@@ -6889,6 +7019,12 @@ show_single_tunnel_status() {
     elif [[ "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" ]]; then
         printf '\n--- AmneziaWG Status (%s) ---\n' "$AWG_IF"
         awg show "$AWG_IF" 2>/dev/null || echo "${AWG_IF} not active"
+    elif [[ "$MODE" == "gre" ]]; then
+        printf '\n--- GRE Status (%s) ---\n' "$GRE_IF"
+        ip -s -d link show dev "$GRE_IF" 2>/dev/null || echo "${GRE_IF} not active"
+    elif [[ "$MODE" == "ipip" ]]; then
+        printf '\n--- IPIP Status (%s) ---\n' "$IPIP_IF"
+        ip -s -d link show dev "$IPIP_IF" 2>/dev/null || echo "${IPIP_IF} not active"
     fi
 
     if [[ "$ROLE" == "foreign" ]]; then
