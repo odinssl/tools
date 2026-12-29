@@ -344,18 +344,19 @@ def generate_xray_config(cfg, local_port):
         if cfg.get("flow"):
             user_obj["flow"] = cfg["flow"]
 
+        vless_settings = {
+            "address": cfg["address"],
+            "port": cfg["port"],
+            "id": cfg["uuid"],
+            "encryption": cfg["encryption"],
+        }
+        if cfg.get("flow"):
+            vless_settings["flow"] = cfg["flow"]
+
         config["outbounds"] = [
             {
                 "protocol": "vless",
-                "settings": {
-                    "vnext": [
-                        {
-                            "address": cfg["address"],
-                            "port": cfg["port"],
-                            "users": [user_obj],
-                        }
-                    ]
-                },
+                "settings": vless_settings,
                 "streamSettings": stream_settings,
             }
         ]
@@ -380,9 +381,10 @@ def run_speedtest_in_ns(name):
 
     print(f"    [>] [{name}] Running speedtest inside isolated VPN namespace...", flush=True)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SPEEDTEST_TIMEOUT)
+        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=SPEEDTEST_TIMEOUT)
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip().replace("\n", " ")[:80]
+            err = (proc.stderr or proc.stdout).strip().replace("\n", " ")[:300]
             print(f"    [x] [{name}] Speedtest failed: {err}", flush=True)
             return False, 0.0, 0.0, 0.0, "", err or f"Exit {proc.returncode}"
 
@@ -830,11 +832,10 @@ def generate_xray_config(ip_address, local_port):
         "tag": "proxy",
         "protocol": "vless",
         "settings": {
-            "vnext": [{
-                "address": ip_address,
-                "port": PORT,
-                "users": [{"id": UUID, "encryption": "none"}]
-            }]
+            "address": ip_address,
+            "port": PORT,
+            "id": UUID,
+            "encryption": "none"
         },
         "streamSettings": {
             "network": "ws",
@@ -1425,10 +1426,10 @@ proxy_url = os.environ.get("PROXY_URL", "")
 
 def fetch_url(url):
     cmds = [
-        ["curl", "-fsSL", "--connect-timeout", "8", "--max-time", "25", url],
+        ["curl", "-fsSL", "-A", "v2rayN/7.0", "--connect-timeout", "8", "--max-time", "25", url],
     ]
     if proxy_url:
-        cmds.append(["curl", "-fsSL", "-x", proxy_url, "--connect-timeout", "15", "--max-time", "45", url])
+        cmds.append(["curl", "-fsSL", "-A", "v2rayN/7.0", "-x", proxy_url, "--connect-timeout", "15", "--max-time", "45", url])
     for cmd in cmds:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True)
