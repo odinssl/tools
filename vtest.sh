@@ -114,7 +114,7 @@ if [[ ! -x "${INSTALL_DIR}/xray" ]]; then
 fi
 echo "    [+] Xray ready at: ${INSTALL_DIR}/xray"
 
-echo "[*] Creating/updating tester.py (VLESS & Shadowsocks speedtester)..."
+echo "[*] Creating/updating tester.py (VLESS/Reality & Shadowsocks speedtester)..."
 cat << 'EOF' > "${TESTER_FILE}"
 import base64
 import json
@@ -212,10 +212,13 @@ def parse_vless(url):
             return None
 
         uuid, netloc = parsed.netloc.split("@")
-        address, port = netloc.split(":")
+        address, port = netloc.rsplit(":", 1)
+        address = address.strip("[]")
         qs = urllib.parse.parse_qs(parsed.query)
 
         alpn_raw = qs.get("alpn", ["http/1.1"])[0]
+        sni = qs.get("sni", [""])[0]
+        host = qs.get("host", [""])[0]
         return {
             "protocol": "vless",
             "raw": url.strip(),
@@ -224,13 +227,17 @@ def parse_vless(url):
             "port": int(port),
             "encryption": qs.get("encryption", ["none"])[0],
             "security": qs.get("security", ["none"])[0],
-            "sni": qs.get("sni", [""])[0],
-            "alpn": alpn_raw.split(",") if alpn_raw else [],
+            "sni": sni,
+            "alpn": [a for a in alpn_raw.split(",") if a] if alpn_raw else [],
             "type": qs.get("type", ["tcp"])[0],
             "headerType": qs.get("headerType", ["none"])[0],
-            "host": qs.get("host", [""])[0],
+            "host": host or sni or address,
             "path": urllib.parse.unquote(qs.get("path", ["/"])[0]),
             "fp": qs.get("fp", ["chrome"])[0],
+            "pbk": qs.get("pbk", [""])[0],
+            "sid": qs.get("sid", [""])[0],
+            "spx": urllib.parse.unquote(qs.get("spx", [""])[0]),
+            "flow": qs.get("flow", [""])[0],
             "name": urllib.parse.unquote(parsed.fragment) or address,
         }
     except Exception:
@@ -240,7 +247,7 @@ def parse_vless(url):
 def generate_xray_config(cfg, local_port):
     config = {
         "log": {"loglevel": "none"},
-        "dns": {"servers": ["1.1.1.1", "8.8.8.8"]},
+        "dns": {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4"},
         "inbounds": [
             {
                 "port": local_port,
@@ -288,6 +295,15 @@ def generate_xray_config(cfg, local_port):
             }
             if cfg["alpn"]:
                 stream_settings["tlsSettings"]["alpn"] = cfg["alpn"]
+        elif cfg["security"] == "reality":
+            stream_settings["realitySettings"] = {
+                "show": False,
+                "fingerprint": cfg["fp"] or "chrome",
+                "serverName": cfg["sni"],
+                "publicKey": cfg.get("pbk", ""),
+                "shortId": cfg.get("sid", ""),
+                "spiderX": cfg.get("spx", ""),
+            }
 
         if cfg["type"] == "tcp" and cfg["headerType"] == "http":
             hosts = [h.strip() for h in cfg["host"].split(",") if h.strip()]
@@ -321,6 +337,13 @@ def generate_xray_config(cfg, local_port):
                 "host": cfg["host"] if cfg["host"] else cfg["sni"],
             }
 
+        user_obj = {
+            "id": cfg["uuid"],
+            "encryption": cfg["encryption"],
+        }
+        if cfg.get("flow"):
+            user_obj["flow"] = cfg["flow"]
+
         config["outbounds"] = [
             {
                 "protocol": "vless",
@@ -329,12 +352,7 @@ def generate_xray_config(cfg, local_port):
                         {
                             "address": cfg["address"],
                             "port": cfg["port"],
-                            "users": [
-                                {
-                                    "id": cfg["uuid"],
-                                    "encryption": cfg["encryption"],
-                                }
-                            ],
+                            "users": [user_obj],
                         }
                     ]
                 },
@@ -436,7 +454,7 @@ def test_single_config(cfg, local_port):
         ns_dir = f"/etc/netns/{NS_NAME}"
         os.makedirs(ns_dir, exist_ok=True)
         with open(f"{ns_dir}/resolv.conf", "w", encoding="utf-8") as f:
-            f.write("nameserver 10.200.200.1\n")
+            f.write("nameserver 10.200.200.1\nnameserver 1.1.1.1\noptions single-request-reopen timeout:2 attempts:2\n")
 
         t2s_proc = subprocess.Popen(
             [
@@ -487,19 +505,70 @@ def load_configs(filename):
     return configs
 
 
+def select_configs(configs):
+    print(f"\n[*] Available configs ({len(configs)}):")
+    print("-" * 80)
+    for idx, cfg in enumerate(configs, start=1):
+        proto = cfg.get("protocol", "vless").upper()
+        sec = cfg.get("security", "")
+        tag = f"{proto}/{sec.upper()}" if sec and sec != "none" else proto
+        print(f"  {idx:2d}. [{tag:<13}] {cfg['name']} ({cfg['host']}:{cfg['port']})")
+    print("-" * 80)
+
+    try:
+        choice = input("Enter config number(s) to test (e.g. 1,3,5 or 1-3, or ENTER/all for all): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return []
+
+    if not choice or choice.lower() in ("all", "a", "*"):
+        return configs
+
+    selected_indices = []
+    seen = set()
+    tokens = choice.replace(",", " ").split()
+    for token in tokens:
+        if "-" in token:
+            parts = token.split("-", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                start_i, end_i = int(parts[0]), int(parts[1])
+                step = 1 if start_i <= end_i else -1
+                for i in range(start_i, end_i + step, step):
+                    if 1 <= i <= len(configs) and i not in seen:
+                        selected_indices.append(i)
+                        seen.add(i)
+            else:
+                print(f"[!] Ignoring invalid range: {token}")
+        elif token.isdigit():
+            i = int(token)
+            if 1 <= i <= len(configs) and i not in seen:
+                selected_indices.append(i)
+                seen.add(i)
+            else:
+                print(f"[!] Ignoring out-of-range index: {token}")
+        else:
+            print(f"[!] Ignoring invalid input: {token}")
+
+    return [configs[i - 1] for i in selected_indices]
+
+
 def main():
     config_file = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_CONFIG_FILE
     if not os.path.exists(XRAY_EXECUTABLE):
         print(f"[!] Error: Xray core not found at {XRAY_EXECUTABLE}", flush=True)
         return
 
-    configs = load_configs(config_file)
-    if not configs:
+    all_configs = load_configs(config_file)
+    if not all_configs:
         print(f"[!] No valid VLESS/Shadowsocks configs found in {config_file}", flush=True)
         return
 
+    configs = select_configs(all_configs)
+    if not configs:
+        print("[!] No configs selected. Exiting.", flush=True)
+        return
+
     print(
-        f"[*] Loaded {len(configs)} configs from {config_file} (Isolated NetNS + tun2socks + Ookla {SPEEDTEST_SERVER_ID})",
+        f"\n[*] Testing {len(configs)} selected config(s) from {config_file} (Isolated NetNS + tun2socks + Ookla {SPEEDTEST_SERVER_ID})",
         flush=True,
     )
     print("-" * 100, flush=True)
@@ -1334,20 +1403,96 @@ touch "${IPS_FILE}"
 
 echo ""
 echo "[*] Config setup (${CONFIG_FILE})"
-read -r -p "    Do you want to paste your VLESS/SS configs now? [y/N]: " PASTE_CHOICE < /dev/tty || PASTE_CHOICE="n"
+read -r -p "    Do you want to paste your VLESS/SS configs or a subscription URL now? [y/N]: " PASTE_CHOICE < /dev/tty || PASTE_CHOICE="n"
 if [[ "${PASTE_CHOICE,,}" == "y" || "${PASTE_CHOICE,,}" == "yes" ]]; then
-    echo "    Paste your configs (one per line). Press ENTER on an empty line (or Ctrl+D) when done:"
-    TMP_CFGS=$(mktemp)
+    echo "    Paste your configs (one per line) or a subscription link (http:// or https://)."
+    echo "    Press ENTER on an empty line (or Ctrl+D) when done:"
+    TMP_RAW=$(mktemp)
     while IFS= read -r line < /dev/tty; do
         [[ -z "$line" ]] && break
-        echo "$line" >> "${TMP_CFGS}"
+        echo "$line" >> "${TMP_RAW}"
     done
-    if [[ -s "${TMP_CFGS}" ]]; then
-        mv "${TMP_CFGS}" "${CONFIG_FILE}"
-        CFG_COUNT=$(grep -cE '^(vless|ss)://' "${CONFIG_FILE}" || true)
-        echo "    [+] Saved ${CFG_COUNT} config(s) to ${CONFIG_FILE}"
+    if [[ -s "${TMP_RAW}" ]]; then
+        export PROXY_URL
+        python3 - "${TMP_RAW}" "${CONFIG_FILE}" << 'PYEOF'
+import base64
+import os
+import subprocess
+import sys
+
+raw_path, out_path = sys.argv[1], sys.argv[2]
+proxy_url = os.environ.get("PROXY_URL", "")
+
+def fetch_url(url):
+    cmds = [
+        ["curl", "-fsSL", "--connect-timeout", "8", "--max-time", "25", url],
+    ]
+    if proxy_url:
+        cmds.append(["curl", "-fsSL", "-x", proxy_url, "--connect-timeout", "15", "--max-time", "45", url])
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except Exception:
+            pass
+    return ""
+
+def try_decode_b64(text):
+    t = "".join(text.split())
+    if not t:
+        return ""
+    if "vless://" in text or "ss://" in text:
+        return text
+    t += "=" * ((4 - len(t) % 4) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(t).decode("utf-8", errors="ignore")
+            if "vless://" in decoded or "ss://" in decoded:
+                return decoded
+        except Exception:
+            pass
+    return text
+
+results = []
+with open(raw_path, "r", encoding="utf-8") as f:
+    lines = [l.strip() for l in f if l.strip()]
+
+for line in lines:
+    if line.startswith("http://") or line.startswith("https://"):
+        print(f"    [*] Fetching subscription: {line}")
+        body = fetch_url(line)
+        if not body:
+            print(f"    [!] Failed to fetch subscription: {line}")
+            continue
+        decoded = try_decode_b64(body)
+        sub_count = 0
+        for sub_line in decoded.splitlines():
+            s = sub_line.strip()
+            if s.startswith("vless://") or s.startswith("ss://"):
+                results.append(s)
+                sub_count += 1
+        print(f"    [+] Decoded {sub_count} config(s) from subscription.")
+    elif line.startswith("vless://") or line.startswith("ss://"):
+        results.append(line)
+    else:
+        decoded = try_decode_b64(line)
+        for sub_line in decoded.splitlines():
+            s = sub_line.strip()
+            if s.startswith("vless://") or s.startswith("ss://"):
+                results.append(s)
+
+if results:
+    with open(out_path, "w", encoding="utf-8") as f:
+        for r in results:
+            f.write(r + "\n")
+    print(f"    [+] Saved {len(results)} config(s) to {out_path}")
+else:
+    print("    [*] No valid VLESS/SS configs found. Keeping existing file.")
+PYEOF
+        rm -f "${TMP_RAW}"
     else
-        rm -f "${TMP_CFGS}"
+        rm -f "${TMP_RAW}"
         echo "    [*] No configs entered. Keeping existing file."
     fi
 fi
