@@ -33,7 +33,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.7.4"
+APP_VERSION="4.8.0"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -238,14 +238,35 @@ valid_port() {
     [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
 }
 
+port_item_in() {
+    local item="$1"
+    printf '%s' "${item%%:*}"
+}
+
+port_item_out() {
+    local item="$1"
+    if [[ "$item" == *:* ]]; then
+        printf '%s' "${item#*:}"
+    else
+        printf '%s' "$item"
+    fi
+}
+
 valid_ports_list() {
     local raw="${1// /}"
     [[ -n "$raw" ]] || return 1
     local -a plist=()
     IFS=',' read -r -a plist <<< "$raw"
-    local p
+    local p p_in p_out
     for p in "${plist[@]}"; do
-        valid_port "$p" || return 1
+        if [[ "$p" == *:* ]]; then
+            p_in="${p%%:*}"
+            p_out="${p#*:}"
+            [[ "$p_out" != *:* ]] || return 1
+            valid_port "$p_in" && valid_port "$p_out" || return 1
+        else
+            valid_port "$p" || return 1
+        fi
     done
     return 0
 }
@@ -2864,11 +2885,13 @@ teardown_runtime() {
         local -a plist=()
         IFS=',' read -r -a plist <<< "$PORTS"
         local port p flag
+        local p_in
         for port in "${plist[@]}"; do
+            p_in="$(port_item_in "$port")"
             for p in tcp udp; do
                 flag="-t"
                 [[ "$p" == "udp" ]] && flag="-u"
-                ipvsadm -D "$flag" "${IR_IP}:${port}" 2>/dev/null || true
+                ipvsadm -D "$flag" "${IR_IP}:${p_in}" 2>/dev/null || true
             done
         done
     fi
@@ -3089,7 +3112,17 @@ slot = int(slot_s)
 base_port = int(base_port_s)
 reverse = (spoof_dir == "reverse")
 profile = "spoof-reverse" if reverse else "spoof-direct"
-ports = [int(p.strip()) for p in ports_s.split(",") if p.strip()]
+port_pairs = []
+for raw_p in ports_s.split(","):
+    raw_p = raw_p.strip()
+    if not raw_p:
+        continue
+    if ":" in raw_p:
+        a, b = raw_p.split(":", 1)
+        port_pairs.append((int(a), int(b)))
+    else:
+        v = int(raw_p)
+        port_pairs.append((v, v))
 ww_path = Path(ww_dir)
 
 def node(name, kind, settings=None, nxt=None):
@@ -3152,14 +3185,14 @@ link_nodes = [
 
 fw_nodes = []
 carrier_ports = []
-for i, p in enumerate(ports):
+for i, (p_in, p_out) in enumerate(port_pairs):
     cport = base_port + i
     carrier_ports.append(cport)
     def n(name, kind, settings=None, nxt=None):
         return node(f"p{i}-{name}", kind, settings, f"p{i}-{nxt}" if nxt else None)
     enc = crypto(password, f"ww-14696-{profile}-{i}")
     if role == "iran":
-        user = n("users", "TcpListener", tcp("0.0.0.0", p), "mux")
+        user = n("users", "TcpListener", tcp("0.0.0.0", p_in), "mux")
         mux = n("mux", "MuxClient", mux_settings(True, 2), "app-bridge" if reverse else "enc")
         if not reverse:
             fw_nodes += [
@@ -3180,7 +3213,7 @@ for i, p in enumerate(ports):
                 n("reverse", "ReverseServer", rev, "reverse-bridge"),
             ]
     else:
-        backend = n("backend", "TcpConnector", tcp("127.0.0.1", p, local_backend=True))
+        backend = n("backend", "TcpConnector", tcp("127.0.0.1", p_out, local_backend=True))
         demux = n("demux", "MuxServer", mux_settings(), "backend")
         if not reverse:
             incoming = tcp(tun_kh, cport)
@@ -3477,21 +3510,23 @@ apply_iran() {
                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
             fi
 
+            local p_in
             for port in "${plist[@]}"; do
+                p_in="$(port_item_in "$port")"
                 for p in "${protos[@]}"; do
                     flag="-t"
                     [[ "$p" == "udp" ]] && flag="-u"
 
-                    iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$port" \
+                    iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$p_in" \
                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$port" \
+                    iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$p_in" \
                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$port" \
+                    iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$p_in" \
                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-                    ipvsadm -D "$flag" "${IR_IP}:${port}" 2>/dev/null || true
-                    ipvsadm -A "$flag" "${IR_IP}:${port}" -s rr
-                    ipvsadm -a "$flag" "${IR_IP}:${port}" -r "${target_hop}:${port}" -i --tun-type gue --tun-port "$TUN_PORT" \
+                    ipvsadm -D "$flag" "${IR_IP}:${p_in}" 2>/dev/null || true
+                    ipvsadm -A "$flag" "${IR_IP}:${p_in}" -s rr
+                    ipvsadm -a "$flag" "${IR_IP}:${p_in}" -r "${target_hop}:${p_in}" -i --tun-type gue --tun-port "$TUN_PORT" \
                         || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
                 done
             done
@@ -3560,13 +3595,15 @@ apply_iran() {
                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
             fi
 
+            local p_in
             for port in "${plist[@]}"; do
+                p_in="$(port_item_in "$port")"
                 for p in "${protos[@]}"; do
-                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port" \
+                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in" \
                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port" \
+                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in" \
                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
-                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$port" \
+                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$p_in" \
                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
                 done
             done
@@ -3598,11 +3635,13 @@ apply_iran() {
             iptables -I INPUT 1 -p "$ip_proto" -s "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
             iptables -I OUTPUT 1 -p "$ip_proto" -d "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
+            local p_in
             for port in "${plist[@]}"; do
+                p_in="$(port_item_in "$port")"
                 for p in "${protos[@]}"; do
-                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
-                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
                 done
             done
 
@@ -3646,18 +3685,20 @@ apply_iran() {
 
                 write_udp2raw_service "${UDP2RAW_BIN} -c -l 127.0.0.1:${TUN_PORT} -r ${f_kh}:${RAW_PORT} -k ${RAW_KEY} --raw-mode faketcp --cipher-mode aes128cbc --auth-mode hmac_sha1 -a"
 
+                local p_in
                 for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
                     for p in "${protos[@]}"; do
                         flag="-t"
                         [[ "$p" == "udp" ]] && flag="-u"
 
-                        iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$port"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                        iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$port"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                        iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$port"                             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                        iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$p_in"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$p_in"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$p_in"                             -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-                        ipvsadm -D "$flag" "${IR_IP}:${port}" 2>/dev/null || true
-                        ipvsadm -A "$flag" "${IR_IP}:${port}" -s rr
-                        ipvsadm -a "$flag" "${IR_IP}:${port}" -r "${target_hop}:${port}" -i --tun-type gue --tun-port "$TUN_PORT"                             || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
+                        ipvsadm -D "$flag" "${IR_IP}:${p_in}" 2>/dev/null || true
+                        ipvsadm -A "$flag" "${IR_IP}:${p_in}" -s rr
+                        ipvsadm -a "$flag" "${IR_IP}:${p_in}" -r "${target_hop}:${p_in}" -i --tun-type gue --tun-port "$TUN_PORT"                             || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
                     done
                 done
                 break_spf_ir=1
@@ -3692,11 +3733,13 @@ apply_iran() {
             iptables -I INPUT 1 -p "$ip_proto" -s "$f_kh"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
             iptables -I OUTPUT 1 -p "$ip_proto" -d "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
+            local p_in
             for port in "${plist[@]}"; do
+                p_in="$(port_item_in "$port")"
                 for p in "${protos[@]}"; do
-                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
-                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$port"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
                 done
             done
 
@@ -3992,9 +4035,16 @@ apply_foreign() {
             ;;
     esac
 
+    local p_in p_out
     for port in "${plist[@]}"; do
+        p_in="$(port_item_in "$port")"
+        p_out="$(port_item_out "$port")"
         for p in "${protos[@]}"; do
-            iptables -I INPUT 1 -i "$decaps_if" -p "$p" --dport "$port" \
+            if [[ "$p_in" != "$p_out" ]]; then
+                iptables -t nat -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p "$p" --dport "$p_in" \
+                    -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "${IR_IP}:${p_out}"
+            fi
+            iptables -I INPUT 1 -i "$decaps_if" -p "$p" --dport "$p_out" \
                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
         done
     done
@@ -4004,10 +4054,16 @@ apply_foreign() {
     fi
 
     for port in "${plist[@]}"; do
-        iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$port" --tcp-flags SYN,RST SYN \
+        p_in="$(port_item_in "$port")"
+        p_out="$(port_item_out "$port")"
+        iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
             -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
-        iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$port" --tcp-flags SYN,RST SYN \
+        iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
             -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+        if [[ "$p_in" != "$p_out" ]]; then
+            iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$p_in" --tcp-flags SYN,RST SYN \
+                -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+        fi
     done
 
     apply_high_traffic_tuning "foreign"
@@ -4074,10 +4130,12 @@ check_foreign_listeners() {
     local -a plist=()
     IFS=',' read -r -a plist <<< "$PORTS"
     local port lines
+    local p_out
     for port in "${plist[@]}"; do
-        lines="$(ss -tulnp 2>/dev/null | grep -E ":${port}[[:space:]]" || true)"
+        p_out="$(port_item_out "$port")"
+        lines="$(ss -tulnp 2>/dev/null | grep -E ":${p_out}[[:space:]]" || true)"
         if [[ -z "$lines" ]]; then
-            warn "No service listening on port ${port} yet. Ensure your 3x-ui/Xray inbound listens on 0.0.0.0:${port} (or ::)."
+            warn "No service listening on port ${p_out} yet (mapping: ${port}). Ensure your 3x-ui/Xray inbound listens on 0.0.0.0:${p_out} (or ::)."
         elif echo "$lines" | grep -q '"x-ui"' && ! echo "$lines" | grep -qi 'xray'; then
             warn "Port ${port} is owned by 'x-ui' web panel (NOT Xray inbound)! Remove panel ports via Option 4 to avoid breaking panel access."
             printf '%s\n' "$lines"
@@ -4212,15 +4270,18 @@ ensure_live_foreign_tcpmss() {
             esac
             [[ -n "$decaps_if" ]] && ip link show dev "$decaps_if" >/dev/null 2>&1 || continue
             IFS=',' read -r -a plist <<< "$PORTS"
+            local p_in p_out
             for port in "${plist[@]}"; do
                 [[ -n "$port" ]] || continue
-                iptables -t mangle -C PREROUTING -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$port" --tcp-flags SYN,RST SYN \
+                p_in="$(port_item_in "$port")"
+                p_out="$(port_item_out "$port")"
+                iptables -t mangle -C PREROUTING -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
                     -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS" 2>/dev/null || \
-                iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$port" --tcp-flags SYN,RST SYN \
+                iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
                     -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
-                iptables -t mangle -C OUTPUT -s "$IR_IP" -p tcp --sport "$port" --tcp-flags SYN,RST SYN \
+                iptables -t mangle -C OUTPUT -s "$IR_IP" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
                     -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS" 2>/dev/null || \
-                iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$port" --tcp-flags SYN,RST SYN \
+                iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
                     -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
             done
         done < <(list_tunnel_names)
@@ -4523,7 +4584,7 @@ prompt_ipv4() {
 prompt_ports_and_proto() {
     local def_ports="${PORTS:-45454}" def_proto="${PROTO:-both}" input
     while true; do
-        read -r -p "Inbound port(s) to forward (comma-separated, e.g. 45454 or 45454,8443) [${def_ports}]: " input
+        read -r -p "Inbound port(s) or mappings (e.g. 45454 or 2053:2083,8443) [${def_ports}]: " input
         input="${input:-$def_ports}"
         input="${input// /}"
         if valid_ports_list "$input"; then
