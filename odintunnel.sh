@@ -33,7 +33,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.9.0"
+APP_VERSION="4.10.0"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -2662,13 +2662,147 @@ restore_sysctl_backup() {
 
 clean_ipt_by_tag() {
     local tag="$1"
-    local table
+    local table line
     for table in raw mangle nat filter; do
-        iptables -t "$table" -S 2>/dev/null \
-            | grep -E -- "--comment \"?${tag}\"?" \
-            | sed 's/^-A /-D /' \
-            | xargs -r -L1 iptables -t "$table" 2>/dev/null || true
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            iptables -w 5 -t "$table" ${line#-A } >/dev/null 2>&1 || true
+        done < <(
+            iptables -w 5 -t "$table" -S 2>/dev/null \
+                | grep -E -- "--comment \"?${tag}\"?" \
+                | sed 's/^-A /-D /' || true
+        )
     done
+}
+
+clean_conflicting_odin_rules() {
+    local role_now="$1"
+    local removed=0 table line vip port p_in p_out
+    local -a plist=()
+    IFS=',' read -r -a plist <<< "${PORTS:-}"
+    local -a vips=()
+    while IFS= read -r vip; do
+        [[ -n "$vip" ]] && vips+=("$vip")
+    done < <(all_iran_vips)
+
+    [[ ${#vips[@]} -eq 0 || ${#plist[@]} -eq 0 ]] && return 0
+
+    for table in raw mangle nat filter; do
+        local -a to_del=()
+        while IFS= read -r line; do
+            [[ "$line" == -A\ * ]] || continue
+            # Only touch Odin-managed rules (including legacy odin-extra-*, odin-tun-*, etc.)
+            [[ "$line" == *"--comment \"odin-"* || "$line" == *"--comment odin-"* ]] || continue
+            # Skip our own current tunnel comment (already cleaned by teardown_runtime)
+            if [[ "$line" == *"--comment \"${IPT_COMMENT}\""* || "$line" == *"--comment ${IPT_COMMENT} "* || "$line" == *"--comment ${IPT_COMMENT}" ]]; then
+                continue
+            fi
+            local matched=0
+            for vip in "${vips[@]}"; do
+                if [[ "$line" != *"-d ${vip}/32"* && "$line" != *"-s ${vip}/32"* ]]; then
+                    continue
+                fi
+                for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
+                    p_out="$(port_item_out "$port")"
+                    if [[ "$line" == *"--dport ${p_in} "* || "$line" == *"--dport ${p_in}" || "$line" == *"--sport ${p_in} "* || "$line" == *"--sport ${p_in}" || "$line" == *"--dport ${p_out} "* || "$line" == *"--dport ${p_out}" || "$line" == *"--sport ${p_out} "* || "$line" == *"--sport ${p_out}" ]]; then
+                        matched=1
+                        break
+                    fi
+                done
+                (( matched == 1 )) && break
+            done
+            if (( matched == 1 )); then
+                to_del+=("$line")
+            fi
+        done < <(iptables -w 5 -t "$table" -S 2>/dev/null || true)
+
+        local del_line
+        for del_line in "${to_del[@]}"; do
+            warn "[CONFLICT-CLEANUP] Removing conflicting [${table}] rule: ${del_line}"
+            iptables -w 5 -t "$table" -D ${del_line#-A } >/dev/null 2>&1 || true
+            removed=$((removed + 1))
+        done
+    done
+
+    if (( removed > 0 )); then
+        log "[CONFLICT-CLEANUP] Removed ${removed} conflicting/duplicate Odin iptables rule(s) before apply."
+    else
+        log "[CONFLICT-CLEANUP] No conflicting Odin iptables rules found."
+    fi
+}
+
+verify_tunnel_routing() {
+    local role_now="$1"
+    local tun_dev="${2:-}"
+    local -a plist=()
+    IFS=',' read -r -a plist <<< "${PORTS:-}"
+    local -a vips=()
+    local vip port p_in p_out errs=0 checked=0
+    while IFS= read -r vip; do
+        [[ -n "$vip" ]] && vips+=("$vip")
+    done < <(all_iran_vips)
+
+    log "=== [VERIFY] Post-Apply Routing & Firewall Check (${role_now^^}: ${TUN_NAME}) ==="
+
+    if [[ "$role_now" == "iran" ]]; then
+        if [[ "$MODE" == "wireguard" || "$MODE" == "amneziawg" || "$MODE" == "amneziawg_wstunnel" || "$MODE" == "gre" || "$MODE" == "ipip" || ( "$MODE" == "spoof_fakeip" && "${SPOOF_CARRIER:-gre}" != "faketcp" ) ]]; then
+            local mark_hex
+            mark_hex="$(printf '0x%x' "$MARK_IR_FWD")"
+            if ip -4 rule show 2>/dev/null | grep -qiE "fwmark (${mark_hex}|${MARK_IR_FWD}) lookup ${TABLE_IR_FWD}\b"; then
+                log "  [OK] ip rule: fwmark ${mark_hex} -> table ${TABLE_IR_FWD}"
+            else
+                err "  [FAIL] ip rule missing for fwmark ${mark_hex} -> table ${TABLE_IR_FWD}"
+                errs=$((errs + 1))
+            fi
+            if [[ -n "$tun_dev" ]] && ip -4 route show table "$TABLE_IR_FWD" 2>/dev/null | grep -q "dev ${tun_dev}"; then
+                log "  [OK] route table ${TABLE_IR_FWD} -> dev ${tun_dev}"
+            else
+                err "  [FAIL] route table ${TABLE_IR_FWD} does not point to dev ${tun_dev:-?}"
+                errs=$((errs + 1))
+            fi
+
+            local mangle_dump
+            mangle_dump="$(iptables -w 5 -t mangle -S PREROUTING 2>/dev/null || true)"
+            for vip in "${vips[@]}"; do
+                for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
+                    checked=$((checked + 1))
+                    local cnt
+                    cnt="$(printf '%s\n' "$mangle_dump" | grep -cE -- "-d ${vip}/32 .+--dport ${p_in} .+--set-(x)?mark ${mark_hex}" || true)"
+                    if (( cnt == 0 )); then
+                        err "  [FAIL] mangle mark ${mark_hex} missing for ${vip}:${p_in}"
+                        errs=$((errs + 1))
+                    fi
+                    local conflict_cnt
+                    conflict_cnt="$(printf '%s\n' "$mangle_dump" | grep -E -- "-d ${vip}/32 .+--dport ${p_in} " | grep -vc -- "${IPT_COMMENT}" || true)"
+                    if (( conflict_cnt > 0 )); then
+                        warn "  [WARN] Found ${conflict_cnt} other mangle rule(s) matching ${vip}:${p_in}"
+                    fi
+                done
+            done
+            log "  [OK] Verified ${checked} (IP:port) mangle mark(s) for ${#vips[@]} IP(s) x ${#plist[@]} port(s) -> ${tun_dev} (errors=${errs})"
+        else
+            log "  [OK] Mode ${MODE} active for ${#vips[@]} IP(s) x ${#plist[@]} port(s)."
+        fi
+    elif [[ "$role_now" == "foreign" ]]; then
+        for vip in "${vips[@]}"; do
+            if lo_has_ipv4 "$vip"; then
+                log "  [OK] VIP ${vip}/32 bound on lo"
+            else
+                err "  [FAIL] VIP ${vip}/32 NOT bound on lo"
+                errs=$((errs + 1))
+            fi
+        done
+        if [[ -n "$tun_dev" ]] && ip link show dev "$tun_dev" >/dev/null 2>&1; then
+            log "  [OK] Decaps interface ${tun_dev} is UP"
+        elif [[ -n "$tun_dev" ]]; then
+            err "  [FAIL] Decaps interface ${tun_dev} is DOWN"
+            errs=$((errs + 1))
+        fi
+        log "  [OK] Foreign verification finished for ${#vips[@]} VIP(s) x ${#plist[@]} port(s) (errors=${errs})"
+    fi
+    return 0
 }
 
 clean_ipt_comment() {
@@ -2738,9 +2872,11 @@ restore_local_rule_to_0() {
 }
 
 cleanup_tunnel_policy_rules() {
-    ip -4 rule del pref "$PREF_KH_SPORT" 2>/dev/null || true
-    ip -4 rule del pref "$PREF_KH_MARK" 2>/dev/null || true
-    ip -4 rule del pref "$PREF_IR_MARK" 2>/dev/null || true
+    while ip -4 rule del pref "$PREF_KH_SPORT" 2>/dev/null; do :; done
+    while ip -4 rule del pref "$PREF_KH_MARK" 2>/dev/null; do :; done
+    while ip -4 rule del pref "$PREF_IR_MARK" 2>/dev/null; do :; done
+    while ip -4 rule del fwmark "$MARK_KH_OUT" lookup "$TABLE_KH_OUT" 2>/dev/null; do :; done
+    while ip -4 rule del fwmark "$MARK_IR_FWD" lookup "$TABLE_IR_FWD" 2>/dev/null; do :; done
     ip -4 route flush table "$TABLE_KH_OUT" 2>/dev/null || true
     ip -4 route flush table "$TABLE_IR_FWD" 2>/dev/null || true
 }
@@ -3469,6 +3605,7 @@ apply_iran() {
     [[ -n "$IFACE" ]] || die "Could not detect main network interface."
 
     teardown_runtime
+    clean_conflicting_odin_rules "iran"
 
     local -a plist=()
     IFS=',' read -r -a plist <<< "$PORTS"
@@ -3803,6 +3940,7 @@ apply_iran() {
     esac
 
     apply_high_traffic_tuning "iran"
+    verify_tunnel_routing "iran" "${tun_dev:-}"
     log "Odin Tunnel [${TUN_NAME}] (Iran Director) applied: $(mode_label "$MODE") | ${IR_IP} -> ${KH_IP} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Sub: ${TUN_IR_IP}<->${TUN_KH_IP} | Ports: ${PORTS} (${PROTO})"
 }
 
@@ -3816,6 +3954,7 @@ apply_foreign() {
     [[ -n "$IFACE" ]] || die "Could not detect main network interface."
 
     teardown_runtime
+    clean_conflicting_odin_rules "foreign"
 
     local -a plist=()
     IFS=',' read -r -a plist <<< "$PORTS"
@@ -4113,6 +4252,7 @@ apply_foreign() {
     done < <(all_iran_vips)
 
     apply_high_traffic_tuning "foreign"
+    verify_tunnel_routing "foreign" "${decaps_if:-}"
     log "Odin Tunnel [${TUN_NAME}] (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Peer: ${peer_src} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
     check_foreign_listeners
 }
