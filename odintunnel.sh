@@ -33,7 +33,7 @@ set -euo pipefail
 # ==============================================================================
 
 APP_NAME="Odin Tunnel"
-APP_VERSION="4.8.0"
+APP_VERSION="4.9.0"
 
 LEGACY_CONF_FILE="/etc/odin-tunnel.conf"
 CONF_DIR="/etc/odin-tunnel"
@@ -114,6 +114,7 @@ DEFAULT_CANARY_PORT="18443"
 ROLE=""
 MODE=""
 IR_IP=""
+EXTRA_IR_IPS=""
 KH_IP=""
 PORTS="45454"
 PROTO="both"
@@ -231,6 +232,20 @@ valid_ipv4_list() {
         valid_ipv4 "$ip" || return 1
     done
     return 0
+}
+
+all_iran_vips() {
+    local -a out=()
+    [[ -n "${IR_IP:-}" ]] && out+=("$IR_IP")
+    if [[ -n "${EXTRA_IR_IPS:-}" ]]; then
+        local -a ex=()
+        local ip
+        IFS=',' read -r -a ex <<< "${EXTRA_IR_IPS// /}"
+        for ip in "${ex[@]}"; do
+            [[ -n "$ip" && "$ip" != "$IR_IP" ]] && out+=("$ip")
+        done
+    fi
+    printf '%s\n' "${out[@]}"
 }
 
 valid_port() {
@@ -522,16 +537,19 @@ pick_free_raw_tcp_port() {
 
 other_active_tunnel_uses_vip() {
     local check_ip="$1" exclude_name="${2:-}"
-    local f n role_f ir_f en_f
+    local f n role_f ir_f ex_f en_f
     for f in "${TUNNELS_DIR}"/*.conf; do
         [[ -f "$f" ]] || continue
         n="$(basename "$f" .conf)"
         [[ "$n" == "$exclude_name" ]] && continue
         role_f="$(sed -n 's/^ROLE="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         ir_f="$(sed -n 's/^IR_IP="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
+        ex_f="$(sed -n 's/^EXTRA_IR_IPS="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
         en_f="$(sed -n 's/^TUN_ENABLED="\?\([^"]*\)"\?/\1/p' "$f" | head -n 1 || true)"
-        if [[ "$role_f" == "foreign" && "$ir_f" == "$check_ip" && "${en_f:-1}" == "1" ]]; then
-            return 0
+        if [[ "$role_f" == "foreign" && "${en_f:-1}" == "1" ]]; then
+            if [[ "$ir_f" == "$check_ip" || ",${ex_f}," == *",${check_ip},"* ]]; then
+                return 0
+            fi
         fi
     done
     return 1
@@ -2266,6 +2284,7 @@ reset_tunnel_vars() {
     ROLE=""
     MODE=""
     IR_IP=""
+    EXTRA_IR_IPS=""
     KH_IP=""
     PORTS="45454"
     PROTO="both"
@@ -2304,6 +2323,7 @@ TUN_ENABLED="${TUN_ENABLED}"
 ROLE="${ROLE}"
 MODE="${MODE}"
 IR_IP="${IR_IP}"
+EXTRA_IR_IPS="${EXTRA_IR_IPS}"
 KH_IP="${KH_IP}"
 PORTS="${PORTS}"
 PROTO="${PROTO}"
@@ -2386,6 +2406,7 @@ encode_setup_token() {
 TUN_NAME=${TUN_NAME}
 MODE=${MODE}
 IR_IP=${IR_IP}
+EXTRA_IR_IPS=${EXTRA_IR_IPS}
 KH_IP=${KH_IP}
 PORTS=${PORTS}
 PROTO=${PROTO}
@@ -2454,6 +2475,7 @@ decode_setup_token() {
             TUN_NAME)    TOKEN_TUN_NAME="$v" ;;
             MODE)        MODE="$v" ;;
             IR_IP)       IR_IP="$v" ;;
+            EXTRA_IR_IPS) EXTRA_IR_IPS="$v" ;;
             KH_IP)       KH_IP="$v" ;;
             PORTS)       PORTS="$v" ;;
             PROTO)       PROTO="$v" ;;
@@ -2884,25 +2906,31 @@ teardown_runtime() {
     if command -v ipvsadm >/dev/null 2>&1 && [[ "$ROLE" == "iran" && -n "$IR_IP" && -n "$PORTS" ]]; then
         local -a plist=()
         IFS=',' read -r -a plist <<< "$PORTS"
-        local port p flag
-        local p_in
-        for port in "${plist[@]}"; do
-            p_in="$(port_item_in "$port")"
-            for p in tcp udp; do
-                flag="-t"
-                [[ "$p" == "udp" ]] && flag="-u"
-                ipvsadm -D "$flag" "${IR_IP}:${p_in}" 2>/dev/null || true
+        local port p flag p_in vip
+        while IFS= read -r vip; do
+            [[ -n "$vip" ]] || continue
+            for port in "${plist[@]}"; do
+                p_in="$(port_item_in "$port")"
+                for p in tcp udp; do
+                    flag="-t"
+                    [[ "$p" == "udp" ]] && flag="-u"
+                    ipvsadm -D "$flag" "${vip}:${p_in}" 2>/dev/null || true
+                done
             done
-        done
+        done < <(all_iran_vips)
     fi
 
     if [[ "$ROLE" == "foreign" ]]; then
         normalize_tun_ports
-        if [[ -n "$IR_IP" ]] && ! other_active_tunnel_uses_vip "$IR_IP" "$TUN_NAME"; then
-            if lo_has_ipv4 "$IR_IP"; then
-                ip addr del "${IR_IP}/32" dev lo 2>/dev/null || true
+        local vip
+        while IFS= read -r vip; do
+            [[ -n "$vip" ]] || continue
+            if ! other_active_tunnel_uses_vip "$vip" "$TUN_NAME"; then
+                if lo_has_ipv4 "$vip"; then
+                    ip addr del "${vip}/32" dev lo 2>/dev/null || true
+                fi
             fi
-        fi
+        done < <(all_iran_vips)
         local fp
         for fp in "$TUN_PORT" "$KH_TUN_PORT"; do
             if [[ -n "$fp" ]] && ! other_active_tunnel_uses_fou_port "$fp" "$TUN_NAME"; then
@@ -3510,26 +3538,29 @@ apply_iran() {
                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
             fi
 
-            local p_in
-            for port in "${plist[@]}"; do
-                p_in="$(port_item_in "$port")"
-                for p in "${protos[@]}"; do
-                    flag="-t"
-                    [[ "$p" == "udp" ]] && flag="-u"
+            local p_in vip
+            while IFS= read -r vip; do
+                [[ -n "$vip" ]] || continue
+                for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
+                    for p in "${protos[@]}"; do
+                        flag="-t"
+                        [[ "$p" == "udp" ]] && flag="-u"
 
-                    iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$p_in" \
-                        -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$p_in" \
-                        -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$p_in" \
-                        -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                        iptables -t raw -I PREROUTING 1 -d "$vip" -p "$p" --dport "$p_in" \
+                            -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -t raw -I OUTPUT 1 -s "$vip" -p "$p" --sport "$p_in" \
+                            -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -I INPUT 1 -d "$vip" -p "$p" --dport "$p_in" \
+                            -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-                    ipvsadm -D "$flag" "${IR_IP}:${p_in}" 2>/dev/null || true
-                    ipvsadm -A "$flag" "${IR_IP}:${p_in}" -s rr
-                    ipvsadm -a "$flag" "${IR_IP}:${p_in}" -r "${target_hop}:${p_in}" -i --tun-type gue --tun-port "$TUN_PORT" \
-                        || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
+                        ipvsadm -D "$flag" "${vip}:${p_in}" 2>/dev/null || true
+                        ipvsadm -A "$flag" "${vip}:${p_in}" -s rr
+                        ipvsadm -a "$flag" "${vip}:${p_in}" -r "${target_hop}:${p_in}" -i --tun-type gue --tun-port "$TUN_PORT" \
+                            || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
+                    done
                 done
-            done
+            done < <(all_iran_vips)
             ;;
 
         wireguard|amneziawg|amneziawg_wstunnel)
@@ -3595,18 +3626,21 @@ apply_iran() {
                     -m comment --comment "$IPT_COMMENT" -j ACCEPT
             fi
 
-            local p_in
-            for port in "${plist[@]}"; do
-                p_in="$(port_item_in "$port")"
-                for p in "${protos[@]}"; do
-                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in" \
-                        -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in" \
-                        -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
-                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$p_in" \
-                        -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            local p_in vip
+            while IFS= read -r vip; do
+                [[ -n "$vip" ]] || continue
+                for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
+                    for p in "${protos[@]}"; do
+                        iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$vip" -p "$p" --dport "$p_in" \
+                            -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$vip" -p "$p" --dport "$p_in" \
+                            -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                        iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$vip" -p "$p" --dport "$p_in" \
+                            -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                    done
                 done
-            done
+            done < <(all_iran_vips)
 
             setup_iran_policy_route "$tun_dev"
             ;;
@@ -3635,15 +3669,18 @@ apply_iran() {
             iptables -I INPUT 1 -p "$ip_proto" -s "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
             iptables -I OUTPUT 1 -p "$ip_proto" -d "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-            local p_in
-            for port in "${plist[@]}"; do
-                p_in="$(port_item_in "$port")"
-                for p in "${protos[@]}"; do
-                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
-                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            local p_in vip
+            while IFS= read -r vip; do
+                [[ -n "$vip" ]] || continue
+                for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
+                    for p in "${protos[@]}"; do
+                        iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                        iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                    done
                 done
-            done
+            done < <(all_iran_vips)
 
             setup_iran_policy_route "$tun_dev"
             ;;
@@ -3685,22 +3722,25 @@ apply_iran() {
 
                 write_udp2raw_service "${UDP2RAW_BIN} -c -l 127.0.0.1:${TUN_PORT} -r ${f_kh}:${RAW_PORT} -k ${RAW_KEY} --raw-mode faketcp --cipher-mode aes128cbc --auth-mode hmac_sha1 -a"
 
-                local p_in
-                for port in "${plist[@]}"; do
-                    p_in="$(port_item_in "$port")"
-                    for p in "${protos[@]}"; do
-                        flag="-t"
-                        [[ "$p" == "udp" ]] && flag="-u"
+                local p_in vip
+                while IFS= read -r vip; do
+                    [[ -n "$vip" ]] || continue
+                    for port in "${plist[@]}"; do
+                        p_in="$(port_item_in "$port")"
+                        for p in "${protos[@]}"; do
+                            flag="-t"
+                            [[ "$p" == "udp" ]] && flag="-u"
 
-                        iptables -t raw -I PREROUTING 1 -d "$IR_IP" -p "$p" --dport "$p_in"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                        iptables -t raw -I OUTPUT 1 -s "$IR_IP" -p "$p" --sport "$p_in"                             -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                        iptables -I INPUT 1 -d "$IR_IP" -p "$p" --dport "$p_in"                             -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                            iptables -t raw -I PREROUTING 1 -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                            iptables -t raw -I OUTPUT 1 -s "$vip" -p "$p" --sport "$p_in" -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                            iptables -I INPUT 1 -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-                        ipvsadm -D "$flag" "${IR_IP}:${p_in}" 2>/dev/null || true
-                        ipvsadm -A "$flag" "${IR_IP}:${p_in}" -s rr
-                        ipvsadm -a "$flag" "${IR_IP}:${p_in}" -r "${target_hop}:${p_in}" -i --tun-type gue --tun-port "$TUN_PORT"                             || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
+                            ipvsadm -D "$flag" "${vip}:${p_in}" 2>/dev/null || true
+                            ipvsadm -A "$flag" "${vip}:${p_in}" -s rr
+                            ipvsadm -a "$flag" "${vip}:${p_in}" -r "${target_hop}:${p_in}" -i --tun-type gue --tun-port "$TUN_PORT" || die "ipvsadm GUE tunneling failed (requires Linux kernel >= 5.2)."
+                        done
                     done
-                done
+                done < <(all_iran_vips)
                 break_spf_ir=1
             elif [[ "$carrier" == "ipip" ]]; then
                 ip_proto="4"; kmod="ipip"; mtu="1460"
@@ -3733,15 +3773,18 @@ apply_iran() {
             iptables -I INPUT 1 -p "$ip_proto" -s "$f_kh"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
             iptables -I OUTPUT 1 -p "$ip_proto" -d "$target_hop"                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
 
-            local p_in
-            for port in "${plist[@]}"; do
-                p_in="$(port_item_in "$port")"
-                for p in "${protos[@]}"; do
-                    iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j CT --notrack
-                    iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
-                    iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$IR_IP" -p "$p" --dport "$p_in"                         -m comment --comment "$IPT_COMMENT" -j ACCEPT
+            local p_in vip
+            while IFS= read -r vip; do
+                [[ -n "$vip" ]] || continue
+                for port in "${plist[@]}"; do
+                    p_in="$(port_item_in "$port")"
+                    for p in "${protos[@]}"; do
+                        iptables -t raw -I PREROUTING 1 -i "$IFACE" -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j CT --notrack
+                        iptables -t mangle -I PREROUTING 1 -i "$IFACE" -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j MARK --set-mark "$MARK_IR_FWD"
+                        iptables -I FORWARD 1 -i "$IFACE" -o "$tun_dev" -d "$vip" -p "$p" --dport "$p_in" -m comment --comment "$IPT_COMMENT" -j ACCEPT
+                    done
                 done
-            done
+            done < <(all_iran_vips)
 
             if command -v ethtool >/dev/null 2>&1; then
                 ethtool -K "$IFACE" tx off gso off tso off >/dev/null 2>&1 || true
@@ -4035,36 +4078,39 @@ apply_foreign() {
             ;;
     esac
 
-    local p_in p_out
+    local p_in p_out vip
     for port in "${plist[@]}"; do
-        p_in="$(port_item_in "$port")"
         p_out="$(port_item_out "$port")"
         for p in "${protos[@]}"; do
-            if [[ "$p_in" != "$p_out" ]]; then
-                iptables -t nat -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p "$p" --dport "$p_in" \
-                    -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "${IR_IP}:${p_out}"
-            fi
             iptables -I INPUT 1 -i "$decaps_if" -p "$p" --dport "$p_out" \
                 -m comment --comment "$IPT_COMMENT" -j ACCEPT
         done
     done
 
-    if ! lo_has_ipv4 "$IR_IP"; then
-        ip addr add "${IR_IP}/32" dev lo
-    fi
-
-    for port in "${plist[@]}"; do
-        p_in="$(port_item_in "$port")"
-        p_out="$(port_item_out "$port")"
-        iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
-            -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
-        iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
-            -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
-        if [[ "$p_in" != "$p_out" ]]; then
-            iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$p_in" --tcp-flags SYN,RST SYN \
-                -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+    while IFS= read -r vip; do
+        [[ -n "$vip" ]] || continue
+        if ! lo_has_ipv4 "$vip"; then
+            ip addr add "${vip}/32" dev lo
         fi
-    done
+        for port in "${plist[@]}"; do
+            p_in="$(port_item_in "$port")"
+            p_out="$(port_item_out "$port")"
+            if [[ "$p_in" != "$p_out" ]]; then
+                for p in "${protos[@]}"; do
+                    iptables -t nat -I PREROUTING 1 -i "$decaps_if" -d "$vip" -p "$p" --dport "$p_in" \
+                        -m comment --comment "$IPT_COMMENT" -j DNAT --to-destination "${vip}:${p_out}"
+                done
+            fi
+            iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$vip" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
+                -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+            iptables -t mangle -I OUTPUT 1 -s "$vip" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
+                -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+            if [[ "$p_in" != "$p_out" ]]; then
+                iptables -t mangle -I OUTPUT 1 -s "$vip" -p tcp --sport "$p_in" --tcp-flags SYN,RST SYN \
+                    -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+            fi
+        done
+    done < <(all_iran_vips)
 
     apply_high_traffic_tuning "foreign"
     log "Odin Tunnel [${TUN_NAME}] (Foreign Exit) applied: $(mode_label "$MODE") | VIP ${IR_IP}/32 on lo | Peer: ${peer_src} | Tun: IR:${IR_TUN_PORT}<->KH:${KH_TUN_PORT} | Ports: ${PORTS} (${PROTO}) | MSS: ${MSS}"
@@ -4270,20 +4316,23 @@ ensure_live_foreign_tcpmss() {
             esac
             [[ -n "$decaps_if" ]] && ip link show dev "$decaps_if" >/dev/null 2>&1 || continue
             IFS=',' read -r -a plist <<< "$PORTS"
-            local p_in p_out
-            for port in "${plist[@]}"; do
-                [[ -n "$port" ]] || continue
-                p_in="$(port_item_in "$port")"
-                p_out="$(port_item_out "$port")"
-                iptables -t mangle -C PREROUTING -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
-                    -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS" 2>/dev/null || \
-                iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$IR_IP" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
-                    -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
-                iptables -t mangle -C OUTPUT -s "$IR_IP" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
-                    -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS" 2>/dev/null || \
-                iptables -t mangle -I OUTPUT 1 -s "$IR_IP" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
-                    -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
-            done
+            local p_in p_out vip
+            while IFS= read -r vip; do
+                [[ -n "$vip" ]] || continue
+                for port in "${plist[@]}"; do
+                    [[ -n "$port" ]] || continue
+                    p_in="$(port_item_in "$port")"
+                    p_out="$(port_item_out "$port")"
+                    iptables -t mangle -C PREROUTING -i "$decaps_if" -d "$vip" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
+                        -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS" 2>/dev/null || \
+                    iptables -t mangle -I PREROUTING 1 -i "$decaps_if" -d "$vip" -p tcp --dport "$p_in" --tcp-flags SYN,RST SYN \
+                        -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+                    iptables -t mangle -C OUTPUT -s "$vip" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
+                        -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS" 2>/dev/null || \
+                    iptables -t mangle -I OUTPUT 1 -s "$vip" -p tcp --sport "$p_out" --tcp-flags SYN,RST SYN \
+                        -m comment --comment "$IPT_COMMENT" -j TCPMSS --set-mss "$MSS"
+                done
+            done < <(all_iran_vips)
         done < <(list_tunnel_names)
     )
 }
