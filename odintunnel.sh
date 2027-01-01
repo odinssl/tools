@@ -305,8 +305,7 @@ get_all_ir_vips() {
             fi
         done
     fi
-    printf '%s
-' "${out[@]}"
+    printf '%s\n' "${out[@]}"
 }
 
 valid_tun_name() {
